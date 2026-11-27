@@ -1,0 +1,23 @@
+[package]
+name = "dg-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+dg-core = { path = "../dg-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+windows.workspace = true
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

@@ -1,0 +1,20 @@
+[package]
+name = "dg-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dg-core = { path = "../dg-core" }
+dg-runtime = { path = "../dg-runtime" }
+dg-storage = { path = "../dg-storage" }
+dg-win = { path = "../dg-win" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

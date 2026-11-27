@@ -1,0 +1,59 @@
+rule_version = "0.1.0"
+
+[idle]
+default_idle_secs = 300
+reading_idle_secs = 900
+media_idle_secs = 1200
+level2_trigger_secs = 120
+
+[blacklist]
+processes = [
+    "keepassxc.exe",
+    "1password.exe",
+    "bitwarden.exe",
+]
+title_keywords = [
+    "InPrivate",
+    "无痕",
+    "隐身",
+    "网上银行",
+]
+
+[reading]
+processes = [
+    "sumatrapdf.exe",
+    "acrobat.exe",
+    "foxitpdfreader.exe",
+    "obsidian.exe",
+    "notion.exe",
+    "typora.exe",
+]
+title_keywords = [
+    ".pdf",
+    "文档",
+    "Documentation",
+]
+
+[[rules]]
+id = "dev-editors"
+category = "开发工具"
+processes = ["code.exe", "cursor.exe", "idea64.exe", "rustrover64.exe", "devenv.exe"]
+title_keywords = []
+
+[[rules]]
+id = "dev-terminals"
+category = "终端与构建"
+processes = ["windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "wezterm-gui.exe"]
+title_keywords = []
+
+[[rules]]
+id = "communication"
+category = "沟通协作"
+processes = ["wechat.exe", "weixin.exe", "feishu.exe", "lark.exe", "dingtalk.exe", "slack.exe", "teams.exe"]
+title_keywords = []
+
+[[rules]]
+id = "browsers-general"
+category = "浏览器（待细分）"
+processes = ["chrome.exe", "msedge.exe", "firefox.exe"]
+title_keywords = []
