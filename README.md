@@ -69,7 +69,7 @@
 ## 项目结构
 
 ```text
-timanage/
+DriftGuard/
 ├── crates/
 │   ├── dg-core/          # 纯业务逻辑：状态机、活动块合并、归属结算、日汇总（#![forbid(unsafe_code)]，零 OS/IO 依赖）
 │   ├── dg-win/           # Windows 采集与桌面感知：前台窗口、空闲/锁屏/全屏检测（唯一允许 unsafe FFI）
@@ -89,7 +89,22 @@ timanage/
 
 ## 快速开始
 
-### 前置环境
+### 方式一：直接下载（开箱即用，推荐）
+
+前往 [GitHub Releases](https://github.com/icmmme/DriftGuard/releases/latest) 下载：
+
+- **单文件绿色版** `DriftGuard.exe`：直接双击即可运行，无需安装向导、不写注册表，也不需要预先配置 API Key 即可纯本地记账。
+- **完整便携包** `DriftGuard-v0.1.0-win-x64-portable.zip`：包含 `DriftGuard.exe`、使用说明以及可选的 `browser-ext/` 浏览器扩展。
+
+> - 系统要求：Windows 10 / 11（系统默认自带 Edge WebView2）。
+> - 数据本地存储于 `%LOCALAPPDATA%\DriftGuard\driftguard.db`，不想使用时直接退出删除文件即可。
+> - 因个人开源项目未购置商业代码签名证书，首次启动如遇 Windows SmartScreen 拦截，点击「更多信息 → 仍要运行」即可。
+
+---
+
+### 方式二：从源码编译运行
+
+#### 前置环境
 
 - **Windows 10 / 11**（已自带或安装 Microsoft Edge WebView2 Runtime）
 - **Rust**（`stable`，含 `cargo` 与 MSVC 工具链）

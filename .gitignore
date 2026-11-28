@@ -1,4 +1,5 @@
 /target/
+/release/
 src-tauri/gen/
 **/*.rs.bk
 data/
