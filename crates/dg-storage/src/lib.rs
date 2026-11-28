@@ -23,7 +23,34 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_stage1_ledger",
         include_str!("../../../migrations/0002_stage1_ledger.sql"),
     ),
+    (
+        "0003_stage3_outbound_and_budget",
+        include_str!("../../../migrations/0003_stage3_outbound_and_budget.sql"),
+    ),
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundLogRow {
+    pub id: i64,
+    pub utc_ms: UtcMs,
+    pub model: String,
+    pub mode: String,
+    pub tokens: u64,
+    pub redacted_payload: String,
+    pub result_summary: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NewOutboundLog<'a> {
+    pub utc_ms: UtcMs,
+    pub model: &'a str,
+    pub mode: &'a str,
+    pub tokens: u64,
+    pub redacted_payload: &'a str,
+    pub result_summary: &'a str,
+    pub ok: bool,
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -451,6 +478,93 @@ impl Storage {
     pub fn kind_roundtrip_check(kind: RawEventKind) -> &'static str {
         kind.as_str()
     }
+
+    pub fn append_outbound_log(&self, entry: &NewOutboundLog<'_>) -> Result<i64, StorageError> {
+        self.conn.execute(
+            "INSERT INTO outbound_log (utc_ms, model, mode, tokens, redacted_payload, result_summary, ok)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                entry.utc_ms.as_i64(),
+                entry.model,
+                entry.mode,
+                i64::try_from(entry.tokens).unwrap_or(i64::MAX),
+                entry.redacted_payload,
+                entry.result_summary,
+                i32::from(entry.ok),
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn query_outbound_logs_between(
+        &self,
+        range_start: UtcMs,
+        range_end: UtcMs,
+    ) -> Result<Vec<OutboundLogRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, utc_ms, model, mode, tokens, redacted_payload, result_summary, ok
+             FROM outbound_log
+             WHERE utc_ms >= ?1 AND utc_ms < ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![range_start.as_i64(), range_end.as_i64()], |row| {
+            let tokens_raw: i64 = row.get(4)?;
+            let ok_raw: i32 = row.get(7)?;
+            Ok(OutboundLogRow {
+                id: row.get(0)?,
+                utc_ms: UtcMs::new(row.get(1)?),
+                model: row.get(2)?,
+                mode: row.get(3)?,
+                tokens: u64::try_from(tokens_raw).unwrap_or(0),
+                redacted_payload: row.get(5)?,
+                result_summary: row.get(6)?,
+                ok: ok_raw != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_daily_budget_usage(
+        &self,
+        date: &str,
+        tokens_delta: u64,
+        screenshots_delta: u32,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO daily_budget (date, tokens_used, screenshots_used)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(date) DO UPDATE SET
+                tokens_used = tokens_used + excluded.tokens_used,
+                screenshots_used = screenshots_used + excluded.screenshots_used",
+            params![
+                date,
+                i64::try_from(tokens_delta).unwrap_or(i64::MAX),
+                i64::from(screenshots_delta),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_daily_budget_usage(&self, date: &str) -> Result<(u64, u32), StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tokens_used, screenshots_used FROM daily_budget WHERE date = ?1")?;
+        let mut rows = stmt.query(params![date])?;
+        if let Some(row) = rows.next()? {
+            let tokens_raw: i64 = row.get(0)?;
+            let shots_raw: i64 = row.get(1)?;
+            Ok((
+                u64::try_from(tokens_raw).unwrap_or(0),
+                u32::try_from(shots_raw).unwrap_or(0),
+            ))
+        } else {
+            Ok((0, 0))
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -673,5 +787,37 @@ mod tests {
         let summary = summarize_day(&segs, date, offset).unwrap();
         assert_eq!(summary.total_ms, 1_320_000);
         assert_eq!(summary.blacklisted_ms, 120_000);
+    }
+
+    #[test]
+    fn stage3_outbound_log_and_daily_budget_roundtrip() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .append_outbound_log(&NewOutboundLog {
+                utc_ms: UtcMs(5_000),
+                model: "deepseek-chat",
+                mode: "text",
+                tokens: 1250,
+                redacted_payload: "sanitized summary",
+                result_summary: "prod (0.90)",
+                ok: true,
+            })
+            .unwrap();
+        let logs = storage
+            .query_outbound_logs_between(UtcMs(0), UtcMs(10_000))
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].tokens, 1250);
+        assert!(logs[0].ok);
+
+        storage
+            .add_daily_budget_usage("2026-11-28", 1250, 0)
+            .unwrap();
+        storage
+            .add_daily_budget_usage("2026-11-28", 500, 1)
+            .unwrap();
+        let (toks, shots) = storage.get_daily_budget_usage("2026-11-28").unwrap();
+        assert_eq!(toks, 1750);
+        assert_eq!(shots, 1);
     }
 }

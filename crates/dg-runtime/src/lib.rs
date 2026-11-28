@@ -4,8 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ext_server;
+
 use dg_core::{CoreEngine, SideEffect, SystemSignal};
 use dg_storage::{Storage, StorageError};
+pub use ext_server::{start_ext_server, ExtServerHandle};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;

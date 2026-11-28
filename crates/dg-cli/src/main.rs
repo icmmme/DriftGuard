@@ -7,11 +7,15 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use dg_core::{
     apply_user_corrections, build_blocks_and_attributions, replay_raw_events, summarize_day,
-    verify_ledger_invariants, BlockConfig, BuiltBlock, CoreEngine, DailySummary, Plan, RulesConfig,
-    SystemSignal, UtcMs,
+    verify_ledger_invariants, AttributionSource, BlockConfig, BuiltBlock, CoreEngine, DailySummary,
+    Plan, RulesConfig, SystemSignal, UtcMs,
 };
-use dg_runtime::{IdleProbe, Runtime};
-use dg_storage::Storage;
+use dg_llm::{
+    select_escalation_queue, BudgetConfig, DailyBudgetUsage, LlmClient, LlmConfig, ModelEndpoint,
+    OutboundPrivacyLevel,
+};
+use dg_runtime::{start_ext_server, IdleProbe, Runtime};
+use dg_storage::{NewOutboundLog, OutboundLogRow, Storage};
 use dg_win::{now_utc_and_mono, WinCollector, WinIdleProbe};
 use std::collections::BTreeMap;
 use std::fs;
@@ -36,12 +40,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the Stage-0 headless Windows collector until Ctrl+C.
+    /// Run the Stage-0/1 headless Windows collector until Ctrl+C.
     Run {
         #[arg(long, default_value = "data/driftguard-stage0.db")]
         db: PathBuf,
         #[arg(long, default_value = "configs/rules.toml")]
         rules: PathBuf,
+        /// Local port for optional browser extension (`0` disables the HTTP bridge).
+        #[arg(long, default_value_t = 18765)]
+        ext_port: u16,
     },
     /// Print the daily summary for a local date (defaults to today).
     Summary {
@@ -68,6 +75,30 @@ enum Commands {
         db: PathBuf,
         #[arg(long, default_value = "configs/rules.toml")]
         rules: PathBuf,
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// Run depth-layer batch LLM classification on uncertain blocks (respecting privacy & budget).
+    Analyze {
+        #[arg(long, default_value = "data/driftguard-stage0.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "configs/rules.toml")]
+        rules: PathBuf,
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long, default_value = "local-only")]
+        privacy: String,
+        #[arg(long)]
+        api_base: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "DRIFTGUARD_API_KEY")]
+        api_key_env: String,
+    },
+    /// Inspect outbound LLM audit logs and daily budget usage ("what was sent today").
+    Outbound {
+        #[arg(long, default_value = "data/driftguard-stage0.db")]
+        db: PathBuf,
         #[arg(long)]
         date: Option<String>,
     },
@@ -103,11 +134,36 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Run { db, rules } => cmd_run(&db, &rules).await,
+        Commands::Run {
+            db,
+            rules,
+            ext_port,
+        } => cmd_run(&db, &rules, ext_port).await,
         Commands::Summary { db, date } => cmd_summary(&db, date.as_deref()),
         Commands::ExportRedacted { db, out } => cmd_export_redacted(&db, &out),
         Commands::Plan { action } => cmd_plan(action),
         Commands::Replay { db, rules, date } => cmd_replay(&db, &rules, date.as_deref()),
+        Commands::Analyze {
+            db,
+            rules,
+            date,
+            privacy,
+            api_base,
+            model,
+            api_key_env,
+        } => {
+            cmd_analyze(
+                &db,
+                &rules,
+                date.as_deref(),
+                &privacy,
+                api_base,
+                model,
+                &api_key_env,
+            )
+            .await
+        }
+        Commands::Outbound { db, date } => cmd_outbound(&db, date.as_deref()),
     }
 }
 
@@ -137,7 +193,18 @@ impl IdleProbe for CliWinIdleProbe {
     }
 }
 
-async fn cmd_run(db_path: &Path, rules_path: &Path) -> Result<()> {
+fn generate_session_token() -> String {
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let pid = std::process::id();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(pid);
+    for b in nanos.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("dg_{h:016x}")
+}
+
+async fn cmd_run(db_path: &Path, rules_path: &Path, ext_port: u16) -> Result<()> {
     let rules = load_rules(rules_path)?;
     let storage = Storage::open(db_path)
         .with_context(|| format!("failed to open database: {}", db_path.display()))?;
@@ -145,6 +212,19 @@ async fn cmd_run(db_path: &Path, rules_path: &Path) -> Result<()> {
 
     let (tx, rx) = mpsc::channel::<SystemSignal>(256);
     let collector = WinCollector::start(tx.clone()).context("failed to start WinCollector")?;
+
+    let ext_server = if ext_port > 0 {
+        let token = generate_session_token();
+        let handle = start_ext_server(ext_port, token.clone(), tx.clone())
+            .await
+            .with_context(|| {
+                format!("failed to start extension HTTP bridge on 127.0.0.1:{ext_port}")
+            })?;
+        info!(addr = %handle.addr(), token = %token, "Browser extension HTTP bridge listening");
+        Some(handle)
+    } else {
+        None
+    };
 
     let shutdown_tx = tx.clone();
     tokio::spawn(async move {
@@ -161,6 +241,9 @@ async fn cmd_run(db_path: &Path, rules_path: &Path) -> Result<()> {
     let runtime_res = Runtime::with_idle_probe(engine, storage, idle_probe, tx)
         .run(rx)
         .await;
+    if let Some(srv) = ext_server {
+        srv.shutdown();
+    }
     collector.shutdown();
     runtime_res.context("runtime exited with error")
 }
@@ -442,4 +525,220 @@ fn print_replay_report(
 
     println!();
     print_summary(summary);
+}
+
+fn parse_privacy_level(raw: &str) -> Result<OutboundPrivacyLevel> {
+    match raw.trim().to_lowercase().as_str() {
+        "local-only" | "local_only" => Ok(OutboundPrivacyLevel::LocalOnly),
+        "text-only" | "text_only" => Ok(OutboundPrivacyLevel::TextOnly),
+        "allow-screenshots" | "allow_screenshots" => Ok(OutboundPrivacyLevel::AllowScreenshots),
+        other => bail!("invalid privacy level '{other}', expected local-only or text-only"),
+    }
+}
+
+async fn cmd_analyze(
+    db_path: &Path,
+    rules_path: &Path,
+    date_str: Option<&str>,
+    privacy_str: &str,
+    api_base: Option<String>,
+    model: Option<String>,
+    api_key_env: &str,
+) -> Result<()> {
+    let rules = load_rules(rules_path)?;
+    let storage = Storage::open(db_path)
+        .with_context(|| format!("failed to open database: {}", db_path.display()))?;
+    let privacy_level = parse_privacy_level(privacy_str)?;
+
+    let now_local = Local::now();
+    let offset_secs = now_local.offset().local_minus_utc();
+    let date = match date_str {
+        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .with_context(|| format!("invalid date '{s}', expected YYYY-MM-DD"))?,
+        None => now_local.date_naive(),
+    };
+    let date_key = date.format("%Y-%m-%d").to_string();
+    let (day_start, day_end) =
+        UtcMs::local_day_bounds(date, offset_secs).context("failed to compute local day bounds")?;
+
+    let events = storage.query_raw_events_between(UtcMs::new(i64::MIN), day_end)?;
+    let day_segments: Vec<_> = replay_raw_events(&events, rules.clone())
+        .into_iter()
+        .filter(|s| s.end_utc_ms > day_start && s.start_utc_ms < day_end)
+        .collect();
+
+    let plans = storage.list_plans(false)?;
+    let mut cache = storage.load_rule_cache()?;
+    let blocks = build_blocks_and_attributions(
+        &day_segments,
+        &plans,
+        &[],
+        &cache,
+        &rules,
+        &BlockConfig::default(),
+    );
+
+    let (tokens_used, screenshots_used) = storage.get_daily_budget_usage(&date_key)?;
+    let budget_cfg = BudgetConfig::default();
+    let usage = DailyBudgetUsage {
+        date: date_key.clone(),
+        tokens_used,
+        screenshots_used,
+    };
+
+    let queue = select_escalation_queue(&blocks, &usage, &budget_cfg, privacy_level);
+    let text_model = match (api_base, model) {
+        (Some(base_url), Some(model_name)) => Some(ModelEndpoint {
+            base_url,
+            model: model_name,
+            api_key: std::env::var(api_key_env).unwrap_or_default(),
+        }),
+        _ => None,
+    };
+
+    let llm = LlmClient::new(LlmConfig {
+        privacy_level,
+        text_model,
+        vision_model: None,
+        timeout_secs: 30,
+    })?;
+
+    let mut analyzed = 0_usize;
+    let mut total_new_tokens = 0_u64;
+
+    for cand in &queue {
+        if usage.tokens_used.saturating_add(total_new_tokens) >= budget_cfg.max_daily_tokens {
+            break;
+        }
+        let Some(bb) = blocks.iter().find(|b| b.block_key == cand.block_key) else {
+            continue;
+        };
+
+        let block_procs: Vec<String> = day_segments
+            .iter()
+            .filter(|s| {
+                s.start_utc_ms >= bb.block.start_utc_ms && s.end_utc_ms <= bb.block.end_utc_ms
+            })
+            .map(|s| {
+                let p = s.process_name.as_deref().unwrap_or("unknown");
+                let t = s.title.as_ref().map(|r| r.expose().as_str()).unwrap_or("");
+                if t.is_empty() {
+                    p.to_string()
+                } else {
+                    format!("{p}: {t}")
+                }
+            })
+            .take(12)
+            .collect();
+
+        let summary_input = format!(
+            "time={}..{}, duration={}, items=[{}]",
+            format_local_hms(bb.block.start_utc_ms, offset_secs),
+            format_local_hms(bb.block.end_utc_ms, offset_secs),
+            format_duration(bb.duration_ms()),
+            block_procs.join(" | ")
+        );
+
+        let now_utc = UtcMs::new(Utc::now().timestamp_millis());
+        let (cls_opt, audit_opt) = llm
+            .classify_text_block(&summary_input, &plans, now_utc)
+            .await?;
+
+        if let Some(audit) = audit_opt {
+            storage.append_outbound_log(&NewOutboundLog {
+                utc_ms: audit.utc_ms,
+                model: &audit.model,
+                mode: &audit.mode,
+                tokens: audit.tokens,
+                redacted_payload: &audit.redacted_payload,
+                result_summary: &audit.result_summary,
+                ok: audit.ok,
+            })?;
+            if audit.tokens > 0 {
+                storage.add_daily_budget_usage(&date_key, audit.tokens, 0)?;
+                total_new_tokens = total_new_tokens.saturating_add(audit.tokens);
+            }
+        }
+
+        if let Some(cls) = cls_opt {
+            analyzed = analyzed.saturating_add(1);
+            if let Some(key) = &cls.suggested_cache_key {
+                if let Some(updated) = cache.record_observation(
+                    key,
+                    &cls.plan_id,
+                    cls.confidence,
+                    AttributionSource::TextLlm,
+                    now_utc,
+                ) {
+                    let cloned = updated.clone();
+                    storage.upsert_rule_cache(&cloned)?;
+                }
+            }
+        }
+    }
+
+    print_analyze_done(
+        &date_key,
+        queue.len(),
+        analyzed,
+        total_new_tokens,
+        privacy_level,
+    );
+    Ok(())
+}
+
+fn cmd_outbound(db_path: &Path, date_str: Option<&str>) -> Result<()> {
+    let storage = Storage::open(db_path)
+        .with_context(|| format!("failed to open database: {}", db_path.display()))?;
+    let now_local = Local::now();
+    let offset_secs = now_local.offset().local_minus_utc();
+    let date = match date_str {
+        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .with_context(|| format!("invalid date '{s}', expected YYYY-MM-DD"))?,
+        None => now_local.date_naive(),
+    };
+    let date_key = date.format("%Y-%m-%d").to_string();
+    let (day_start, day_end) =
+        UtcMs::local_day_bounds(date, offset_secs).context("failed to compute local day bounds")?;
+    let logs = storage.query_outbound_logs_between(day_start, day_end)?;
+    let (tokens_used, screenshots_used) = storage.get_daily_budget_usage(&date_key)?;
+    print_outbound_logs(&date_key, &logs, tokens_used, screenshots_used, offset_secs);
+    Ok(())
+}
+
+#[allow(clippy::print_stdout)]
+fn print_analyze_done(
+    date_key: &str,
+    candidates: usize,
+    analyzed: usize,
+    tokens: u64,
+    level: OutboundPrivacyLevel,
+) {
+    println!(
+        "Analyze ({date_key}, privacy={level:?}): {candidates} candidate block(s), {analyzed} analyzed, {tokens} tokens used."
+    );
+}
+
+#[allow(clippy::print_stdout)]
+fn print_outbound_logs(
+    date_key: &str,
+    logs: &[OutboundLogRow],
+    tokens_used: u64,
+    screenshots_used: u32,
+    offset_secs: i32,
+) {
+    println!(
+        "=== Outbound Audit Logs ({date_key}) | tokens={tokens_used}/200000 screenshots={screenshots_used}/100 ==="
+    );
+    if logs.is_empty() {
+        println!("No outbound requests recorded for {date_key}.");
+        return;
+    }
+    for row in logs {
+        let hms = format_local_hms(row.utc_ms, offset_secs);
+        println!(
+            "[{hms}] {} ({}) | {} tokens | {} | payload: {}",
+            row.model, row.mode, row.tokens, row.result_summary, row.redacted_payload
+        );
+    }
 }
