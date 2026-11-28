@@ -10,12 +10,13 @@ use dg_core::{
     verify_ledger_invariants, BlockConfig, BuiltBlock, CoreEngine, DailySummary, Plan, RulesConfig,
     SystemSignal, UtcMs,
 };
-use dg_runtime::Runtime;
+use dg_runtime::{IdleProbe, Runtime};
 use dg_storage::Storage;
-use dg_win::{now_utc_and_mono, WinCollector};
+use dg_win::{now_utc_and_mono, WinCollector, WinIdleProbe};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -128,6 +129,14 @@ fn load_rules(path: &Path) -> Result<RulesConfig> {
     RulesConfig::from_toml_str(&toml_text).context("failed to parse rules config")
 }
 
+struct CliWinIdleProbe(WinIdleProbe);
+
+impl IdleProbe for CliWinIdleProbe {
+    fn probe(&self) -> (bool, bool) {
+        self.0.probe()
+    }
+}
+
 async fn cmd_run(db_path: &Path, rules_path: &Path) -> Result<()> {
     let rules = load_rules(rules_path)?;
     let storage = Storage::open(db_path)
@@ -147,8 +156,11 @@ async fn cmd_run(db_path: &Path, rules_path: &Path) -> Result<()> {
         }
     });
 
-    info!(db = %db_path.display(), "Stage-0 collector running (press Ctrl+C to stop)");
-    let runtime_res = Runtime::new(engine, storage).run(rx).await;
+    info!(db = %db_path.display(), "Stage-0/1 collector running (press Ctrl+C to stop)");
+    let idle_probe = Arc::new(CliWinIdleProbe(WinIdleProbe::new()));
+    let runtime_res = Runtime::with_idle_probe(engine, storage, idle_probe, tx)
+        .run(rx)
+        .await;
     collector.shutdown();
     runtime_res.context("runtime exited with error")
 }

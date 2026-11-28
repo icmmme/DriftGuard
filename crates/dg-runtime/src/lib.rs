@@ -6,6 +6,8 @@
 
 use dg_core::{CoreEngine, SideEffect, SystemSignal};
 use dg_storage::{Storage, StorageError};
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
@@ -16,15 +18,51 @@ pub enum RuntimeError {
     Storage(#[from] StorageError),
 }
 
+/// Pluggable level-2 idle context probe (audio output & screen change detection).
+pub trait IdleProbe: Send + Sync + 'static {
+    fn probe(&self) -> (bool, bool);
+}
+
+#[derive(Debug, Default)]
+pub struct NoopIdleProbe;
+
+impl IdleProbe for NoopIdleProbe {
+    fn probe(&self) -> (bool, bool) {
+        (false, false)
+    }
+}
+
 pub struct Runtime {
     engine: CoreEngine,
     storage: Storage,
+    idle_probe: Arc<dyn IdleProbe>,
+    signal_tx: Option<mpsc::Sender<SystemSignal>>,
 }
 
 impl Runtime {
     #[must_use]
-    pub const fn new(engine: CoreEngine, storage: Storage) -> Self {
-        Self { engine, storage }
+    pub fn new(engine: CoreEngine, storage: Storage) -> Self {
+        Self {
+            engine,
+            storage,
+            idle_probe: Arc::new(NoopIdleProbe),
+            signal_tx: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_idle_probe(
+        engine: CoreEngine,
+        storage: Storage,
+        idle_probe: Arc<dyn IdleProbe>,
+        signal_tx: mpsc::Sender<SystemSignal>,
+    ) -> Self {
+        Self {
+            engine,
+            storage,
+            idle_probe,
+            signal_tx: Some(signal_tx),
+        }
     }
 
     /// Run the single-owner event loop until a `Shutdown` signal arrives or the channel closes.
@@ -71,9 +109,33 @@ impl Runtime {
                     );
                     self.storage.insert_segment(&seg)?;
                 }
-                SideEffect::ProbeIdleContext { .. } => {
-                    // Stage 0 logs probe triggers; Stage 1 dispatches async audio/screen probes.
-                    debug!("level-2 idle context probe requested");
+                SideEffect::ProbeIdleContext { utc_ms, mono_ms } => {
+                    if let Some(tx) = &self.signal_tx {
+                        let probe = Arc::clone(&self.idle_probe);
+                        let tx_clone = tx.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                tokio::task::spawn_blocking(move || probe.probe()),
+                            )
+                            .await;
+
+                            let (has_audio, screen_changed) =
+                                res.ok().and_then(Result::ok).unwrap_or((false, false));
+
+                            let _ = tx_clone
+                                .send(SystemSignal::IdleContextResult {
+                                    utc_ms,
+                                    mono_ms,
+                                    has_audio,
+                                    screen_changed,
+                                    is_reading_app: false,
+                                })
+                                .await;
+                        });
+                    } else {
+                        debug!("level-2 idle context probe requested (no loopback channel)");
+                    }
                 }
             }
         }
@@ -85,6 +147,21 @@ impl Runtime {
 mod tests {
     use super::*;
     use dg_core::{MonoMs, Redacted, RulesConfig, UtcMs};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct MockAudioProbe {
+        called: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+
+    impl IdleProbe for MockAudioProbe {
+        fn probe(&self) -> (bool, bool) {
+            self.called.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
+            (true, false)
+        }
+    }
 
     #[tokio::test]
     async fn actor_loop_persists_segments_and_stops_on_shutdown() {
@@ -111,7 +188,55 @@ mod tests {
         .unwrap();
 
         let runtime = Runtime::new(engine, storage);
-        // Verify by re-running query if we keep a handle, or just assert clean completion here.
         runtime.run(rx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn level2_idle_probe_dispatches_and_feeds_back_context() {
+        let rules =
+            RulesConfig::from_toml_str(include_str!("../../../configs/rules.toml")).unwrap();
+        let engine = CoreEngine::new(rules);
+        let storage = Storage::open_in_memory().unwrap();
+        let (tx, rx) = mpsc::channel(32);
+
+        let called = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let probe = Arc::new(MockAudioProbe {
+            called: Arc::clone(&called),
+            notify: Arc::clone(&notify),
+        });
+
+        let runtime = Runtime::with_idle_probe(engine, storage, probe, tx.clone());
+        let handle = tokio::spawn(runtime.run(rx));
+
+        tx.send(SystemSignal::InputTick {
+            utc_ms: UtcMs(1_000),
+            mono_ms: MonoMs(1_000),
+            last_input_tick_ms: 42,
+        })
+        .await
+        .unwrap();
+        // Trigger level-2 probe (>= 120s unchanged input)
+        tx.send(SystemSignal::InputTick {
+            utc_ms: UtcMs(125_000),
+            mono_ms: MonoMs(125_000),
+            last_input_tick_ms: 42,
+        })
+        .await
+        .unwrap();
+
+        notify.notified().await;
+        assert!(called.load(Ordering::SeqCst));
+
+        // Give the spawned probe task a moment to send IdleContextResult before Shutdown.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(SystemSignal::Shutdown {
+            utc_ms: UtcMs(126_000),
+            mono_ms: MonoMs(126_000),
+        })
+        .await
+        .unwrap();
+
+        handle.await.unwrap().unwrap();
     }
 }
