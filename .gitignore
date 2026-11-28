@@ -1,9 +1,12 @@
 /target/
+src-tauri/gen/
 **/*.rs.bk
 data/
 *.db
 *.db-wal
 *.db-shm
+widget_pos.json
+settings.json
 .env
 *.log
 node_modules/

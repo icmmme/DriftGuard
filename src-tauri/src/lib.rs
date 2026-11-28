@@ -1,0 +1,1253 @@
+//! Tauri 2 Windows desktop shell for DriftGuard.
+//!
+//! Architecture:
+//! - Frameless transparent `widget` window supporting 13 preset skins & 4 desktop dock modes
+//!   (`free`, `edge_dock`, `top_island`, `hotkey_only`).
+//! - On-demand `main` window (closing destroys its WebView2 instance to stay <120MB RAM).
+//! - Always-on Rust background actor (`WinCollector` + `Runtime` + SQLite WAL).
+//! - System tray + global shortcut (`Alt+D`) + fullscreen auto-hide (`SHQueryUserNotificationState`).
+
+#![forbid(unsafe_code)]
+
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone};
+use dg_core::{
+    apply_user_corrections, build_blocks_and_attributions, AttributionStatus, BlockConfig,
+    CoreEngine, Plan, RulesConfig, SystemSignal, Todo, UserCorrection, UtcMs,
+};
+use dg_runtime::{IdleProbe, Runtime};
+use dg_storage::{Storage, TodoRow};
+use dg_win::{is_fullscreen_app_active, now_utc_and_mono, WinCollector, WinIdleProbe};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
+};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+const DEFAULT_RULES_TOML: &str = include_str!("../../configs/rules.toml");
+
+struct DesktopIdleProbe(WinIdleProbe);
+
+impl IdleProbe for DesktopIdleProbe {
+    fn probe(&self) -> (bool, bool) {
+        self.0.probe()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PrivacySettingsDto {
+    outbound_level: String,
+    blacklist_processes: Vec<String>,
+    blacklist_keywords: Vec<String>,
+    text_model_base_url: String,
+    text_model_name: String,
+    vision_model_base_url: String,
+    vision_model_name: String,
+    retention_days: u32,
+}
+
+impl Default for PrivacySettingsDto {
+    fn default() -> Self {
+        Self {
+            outbound_level: "text_only".to_string(),
+            blacklist_processes: vec![
+                "keepassxc.exe".to_string(),
+                "1password.exe".to_string(),
+                "bitwarden.exe".to_string(),
+            ],
+            blacklist_keywords: vec![
+                "InPrivate".to_string(),
+                "无痕".to_string(),
+                "隐身".to_string(),
+                "网上银行".to_string(),
+            ],
+            text_model_base_url: "https://api.deepseek.com/v1".to_string(),
+            text_model_name: "deepseek-chat".to_string(),
+            vision_model_base_url: String::new(),
+            vision_model_name: String::new(),
+            retention_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PrivacySettingsPatch {
+    outbound_level: Option<String>,
+    blacklist_processes: Option<Vec<String>>,
+    blacklist_keywords: Option<Vec<String>>,
+    text_model_base_url: Option<String>,
+    text_model_name: Option<String>,
+    vision_model_base_url: Option<String>,
+    vision_model_name: Option<String>,
+    retention_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AddPlanInput {
+    name: String,
+    description: String,
+    repos: Vec<String>,
+    domains: Vec<String>,
+    keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DailySummaryDto {
+    date: String,
+    total_ms: u64,
+    identified_ms: u64,
+    unidentified_ms: u64,
+    blacklisted_ms: u64,
+    possible_idle_ms: u64,
+    tentative_ms: u64,
+    by_category: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AttributionDto {
+    plan_id: String,
+    plan_name: String,
+    duration_ms: u64,
+    status: String,
+    source: String,
+    confidence: f32,
+    evidence: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct InterleaveTagDto {
+    label: String,
+    duration_ms: u64,
+    switch_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BuiltBlockDto {
+    block_key: String,
+    start_utc_ms: i64,
+    end_utc_ms: i64,
+    duration_ms: u64,
+    attributions: Vec<AttributionDto>,
+    interleave_summary: Vec<InterleaveTagDto>,
+    segment_count: usize,
+    is_idle: bool,
+    is_blacklisted: bool,
+    unidentified: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlanDto {
+    id: String,
+    name: String,
+    description: String,
+    keywords: Vec<String>,
+    repos: Vec<String>,
+    domains: Vec<String>,
+    today_ms: u64,
+    total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TodoDto {
+    id: String,
+    title: String,
+    due_date: Option<String>,
+    plan_id: Option<String>,
+    completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RuleCacheEntryDto {
+    feature_key: String,
+    plan_id: String,
+    source: String,
+    hit_count: u32,
+    status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OutboundLogDto {
+    id: String,
+    utc_ms: i64,
+    time_range: String,
+    model: String,
+    mode: String,
+    tokens: u64,
+    estimated_cost_cny: f64,
+    apps: Vec<String>,
+    hints: Vec<String>,
+    redacted_items: Vec<String>,
+    redacted_payload: String,
+    result_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ActivityBreakdownItemDto {
+    id: String,
+    app: String,
+    detail: String,
+    duration_ms: u64,
+    plan_id: String,
+    plan_name: String,
+    block_key: String,
+    is_unidentified: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HeatmapDayDto {
+    date: String,
+    total_ms: u64,
+    by_plan: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TopPlanDto {
+    id: String,
+    name: String,
+    today_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WidgetStateDto {
+    current_label: String,
+    current_status: String,
+    segment_duration_ms: u64,
+    today_total_ms: u64,
+    top_plans: Vec<TopPlanDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AppSnapshotDto {
+    summary: DailySummaryDto,
+    blocks: Vec<BuiltBlockDto>,
+    plans: Vec<PlanDto>,
+    todos: Vec<TodoDto>,
+    rule_cache: Vec<RuleCacheEntryDto>,
+    outbound_logs: Vec<OutboundLogDto>,
+    activities: Vec<ActivityBreakdownItemDto>,
+    heatmap: Vec<HeatmapDayDto>,
+    settings: PrivacySettingsDto,
+    widget: WidgetStateDto,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct SavedWidgetPos {
+    x: i32,
+    y: i32,
+}
+
+fn load_widget_pos(path: &Path) -> Option<SavedWidgetPos> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SavedWidgetPos>(&raw).ok())
+}
+
+fn save_widget_pos(path: &Path, pos: SavedWidgetPos) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&pos) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+struct DesktopState {
+    db_path: PathBuf,
+    settings_path: PathBuf,
+    pos_path: PathBuf,
+    rules: RulesConfig,
+    settings: Mutex<PrivacySettingsDto>,
+    user_wants_visible: Arc<AtomicBool>,
+    hidden_by_fullscreen: Arc<AtomicBool>,
+    dock_mode: Mutex<String>,
+}
+
+impl DesktopState {
+    fn open_storage(&self) -> Result<Storage, String> {
+        Storage::open(&self.db_path).map_err(|e| format!("open db failed: {e}"))
+    }
+
+    fn current_settings(&self) -> PrivacySettingsDto {
+        self.settings.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+fn data_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local_app_data).join("DriftGuard")
+    } else {
+        PathBuf::from("data")
+    }
+}
+
+fn load_settings_file(path: &Path) -> PrivacySettingsDto {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PrivacySettingsDto>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings_file(path: &Path, settings: &PrivacySettingsDto) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
+    let storage = state.open_storage()?;
+    let now_local = Local::now();
+    let today: NaiveDate = now_local.date_naive();
+    let offset_secs = now_local.offset().local_minus_utc();
+    let date_iso = today.format("%Y-%m-%d").to_string();
+
+    let (day_start, day_end) = UtcMs::local_day_bounds(today, offset_secs)
+        .ok_or_else(|| "invalid local day bounds".to_string())?;
+
+    let segments = storage
+        .query_segments_between(day_start, day_end)
+        .map_err(|e| format!("query segments: {e}"))?;
+    let plans_raw = storage
+        .list_plans(false)
+        .map_err(|e| format!("list plans: {e}"))?;
+    let todos_raw = storage
+        .list_todos()
+        .map_err(|e| format!("list todos: {e}"))?;
+    let rule_cache = storage
+        .load_rule_cache()
+        .map_err(|e| format!("load rule cache: {e}"))?;
+    let corrections = storage
+        .list_user_corrections()
+        .map_err(|e| format!("list corrections: {e}"))?;
+    let outbound_raw = storage
+        .query_outbound_logs_between(day_start, day_end)
+        .map_err(|e| format!("query outbound logs: {e}"))?;
+
+    let core_todos: Vec<Todo> = todos_raw
+        .iter()
+        .map(|t| Todo {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            due_date: t.due_date.clone(),
+            plan_id: t.plan_id.clone(),
+            completed: t.completed,
+        })
+        .collect();
+
+    let built = build_blocks_and_attributions(
+        &segments,
+        &plans_raw,
+        &core_todos,
+        &rule_cache,
+        &state.rules,
+        &BlockConfig::default(),
+    );
+    let final_blocks = apply_user_corrections(&built, &corrections);
+
+    let plan_name_map: HashMap<&str, &str> = plans_raw
+        .iter()
+        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .collect();
+
+    let mut total_ms: u64 = 0;
+    let mut identified_ms: u64 = 0;
+    let mut unidentified_ms: u64 = 0;
+    let mut blacklisted_ms: u64 = 0;
+    let mut possible_idle_ms: u64 = 0;
+    let mut tentative_ms: u64 = 0;
+    let mut by_category: BTreeMap<String, u64> = BTreeMap::new();
+    let mut plan_today_ms: HashMap<String, u64> = HashMap::new();
+
+    for seg in &segments {
+        if seg.is_idle {
+            possible_idle_ms = possible_idle_ms.saturating_add(seg.duration_ms());
+        }
+    }
+
+    let mut block_dtos = Vec::with_capacity(final_blocks.len());
+    for bb in &final_blocks {
+        let dur = bb.duration_ms();
+        let is_blacklisted = bb
+            .attributions
+            .iter()
+            .any(|a| a.plan_id == "category:仅计时（黑名单）")
+            || bb.block.merge_reason == "blacklisted";
+        let is_unidentified = !is_blacklisted
+            && bb
+                .attributions
+                .iter()
+                .all(|a| a.plan_id == "unidentified" || a.plan_id == "category:未识别");
+
+        total_ms = total_ms.saturating_add(dur);
+        if is_blacklisted {
+            blacklisted_ms = blacklisted_ms.saturating_add(dur);
+            *by_category
+                .entry("仅计时（黑名单）".to_string())
+                .or_insert(0) += dur;
+        } else {
+            for attr in &bb.attributions {
+                let is_unk = attr.plan_id == "unidentified" || attr.plan_id == "category:未识别";
+                let display_name = if is_unk {
+                    "待归类时间".to_string()
+                } else if let Some(name) = plan_name_map.get(attr.plan_id.as_str()) {
+                    (*name).to_string()
+                } else if let Some(stripped) = attr.plan_id.strip_prefix("category:") {
+                    stripped.to_string()
+                } else {
+                    attr.plan_id.clone()
+                };
+
+                if is_unk {
+                    unidentified_ms = unidentified_ms.saturating_add(attr.duration_ms);
+                } else {
+                    identified_ms = identified_ms.saturating_add(attr.duration_ms);
+                    if plan_name_map.contains_key(attr.plan_id.as_str()) {
+                        *plan_today_ms.entry(attr.plan_id.clone()).or_insert(0) += attr.duration_ms;
+                    }
+                }
+                if attr.status == AttributionStatus::Tentative {
+                    tentative_ms = tentative_ms.saturating_add(attr.duration_ms);
+                }
+                *by_category.entry(display_name).or_insert(0) += attr.duration_ms;
+            }
+        }
+
+        let attr_dtos: Vec<AttributionDto> = bb
+            .attributions
+            .iter()
+            .map(|a| {
+                let is_unk = a.plan_id == "unidentified" || a.plan_id == "category:未识别";
+                let label = if is_unk {
+                    "待归类时间".to_string()
+                } else if let Some(name) = plan_name_map.get(a.plan_id.as_str()) {
+                    (*name).to_string()
+                } else if let Some(stripped) = a.plan_id.strip_prefix("category:") {
+                    stripped.to_string()
+                } else {
+                    a.plan_id.clone()
+                };
+                AttributionDto {
+                    plan_id: if is_unk {
+                        "unidentified".to_string()
+                    } else {
+                        a.plan_id.clone()
+                    },
+                    plan_name: label,
+                    duration_ms: a.duration_ms,
+                    status: match a.status {
+                        AttributionStatus::Final => "final".to_string(),
+                        AttributionStatus::Tentative => "tentative".to_string(),
+                    },
+                    source: a.source.as_str().to_string(),
+                    confidence: a.confidence,
+                    evidence: a.evidence.clone(),
+                }
+            })
+            .collect();
+
+        block_dtos.push(BuiltBlockDto {
+            block_key: bb.block_key.clone(),
+            start_utc_ms: bb.block.start_utc_ms.as_i64(),
+            end_utc_ms: bb.block.end_utc_ms.as_i64(),
+            duration_ms: dur,
+            attributions: attr_dtos,
+            interleave_summary: bb
+                .interleave_summary
+                .iter()
+                .map(|t| InterleaveTagDto {
+                    label: t.label.clone(),
+                    duration_ms: t.duration_ms,
+                    switch_count: t.switch_count,
+                })
+                .collect(),
+            segment_count: bb.segment_count,
+            is_idle: false,
+            is_blacklisted,
+            unidentified: is_unidentified,
+        });
+    }
+
+    // Aggregate top concrete activities from today's non-idle segments
+    struct ActAccum {
+        duration_ms: u64,
+        plan_id: String,
+        plan_name: String,
+        block_key: String,
+        is_unidentified: bool,
+    }
+    let mut act_map: HashMap<(String, String), ActAccum> = HashMap::new();
+    for seg in &segments {
+        if seg.is_idle {
+            continue;
+        }
+        let app = seg
+            .process_name
+            .clone()
+            .unwrap_or_else(|| "未知进程".to_string());
+        let detail = if seg.is_blacklisted {
+            "隐私黑名单（仅计时）".to_string()
+        } else {
+            seg.title
+                .as_ref()
+                .map(|t| t.expose().chars().take(48).collect::<String>())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| seg.category.clone())
+        };
+        let matching_block = block_dtos.iter().find(|b| {
+            seg.start_utc_ms.as_i64() >= b.start_utc_ms && seg.start_utc_ms.as_i64() < b.end_utc_ms
+        });
+        let (plan_id, plan_name, bkey, is_unk) = if let Some(mb) = matching_block {
+            let first = mb.attributions.first();
+            (
+                first
+                    .map(|a| a.plan_id.clone())
+                    .unwrap_or_else(|| "unidentified".to_string()),
+                first
+                    .map(|a| a.plan_name.clone())
+                    .unwrap_or_else(|| "待归类".to_string()),
+                mb.block_key.clone(),
+                mb.unidentified,
+            )
+        } else {
+            (
+                format!("category:{}", seg.category),
+                seg.category.clone(),
+                String::new(),
+                false,
+            )
+        };
+        let entry = act_map.entry((app, detail)).or_insert(ActAccum {
+            duration_ms: 0,
+            plan_id,
+            plan_name,
+            block_key: bkey,
+            is_unidentified: is_unk,
+        });
+        entry.duration_ms = entry.duration_ms.saturating_add(seg.duration_ms());
+    }
+
+    let mut activities: Vec<ActivityBreakdownItemDto> = act_map
+        .into_iter()
+        .enumerate()
+        .map(|(idx, ((app, detail), acc))| ActivityBreakdownItemDto {
+            id: format!("act_{idx}"),
+            app,
+            detail,
+            duration_ms: acc.duration_ms,
+            plan_id: acc.plan_id,
+            plan_name: acc.plan_name,
+            block_key: acc.block_key,
+            is_unidentified: acc.is_unidentified,
+        })
+        .collect();
+    activities.sort_by_key(|a| std::cmp::Reverse(a.duration_ms));
+    activities.truncate(12);
+
+    // 24-week (168-day) heatmap from SQLite segments
+    let start_date = today - ChronoDuration::days(167);
+    let (hm_start, _) = UtcMs::local_day_bounds(start_date, offset_secs)
+        .ok_or_else(|| "invalid heatmap start date".to_string())?;
+    let hm_segments = storage
+        .query_segments_between(hm_start, day_end)
+        .map_err(|e| format!("heatmap query: {e}"))?;
+    let mut day_totals: HashMap<String, u64> = HashMap::new();
+    for seg in &hm_segments {
+        if seg.is_idle {
+            continue;
+        }
+        if let Some(dt) = chrono::DateTime::from_timestamp_millis(seg.start_utc_ms.as_i64()) {
+            let local_dt = Local.from_utc_datetime(&dt.naive_utc());
+            let key = format!(
+                "{:04}-{:02}-{:02}",
+                local_dt.year(),
+                local_dt.month(),
+                local_dt.day()
+            );
+            *day_totals.entry(key).or_insert(0) += seg.duration_ms();
+        }
+    }
+
+    let mut heatmap = Vec::with_capacity(168);
+    for offset in (0..168).rev() {
+        let d = today - ChronoDuration::days(offset);
+        let iso = d.format("%Y-%m-%d").to_string();
+        let ms = if offset == 0 {
+            total_ms
+        } else {
+            day_totals.get(&iso).copied().unwrap_or(0)
+        };
+        let by_plan = if offset == 0 {
+            plan_today_ms.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        } else {
+            BTreeMap::new()
+        };
+        heatmap.push(HeatmapDayDto {
+            date: iso,
+            total_ms: ms,
+            by_plan,
+        });
+    }
+
+    let plan_dtos: Vec<PlanDto> = plans_raw
+        .into_iter()
+        .map(|p| {
+            let today_ms = plan_today_ms.get(&p.id).copied().unwrap_or(0);
+            PlanDto {
+                id: p.id,
+                name: p.name,
+                description: p.description,
+                keywords: p.keywords,
+                repos: p.repos,
+                domains: p.domains,
+                today_ms,
+                total_ms: today_ms,
+            }
+        })
+        .collect();
+
+    let mut top_plans: Vec<TopPlanDto> = plan_dtos
+        .iter()
+        .map(|p| TopPlanDto {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            today_ms: p.today_ms,
+        })
+        .collect();
+    top_plans.sort_by_key(|a| std::cmp::Reverse(a.today_ms));
+    top_plans.truncate(3);
+
+    let latest_block = block_dtos.last();
+    let (current_label, current_status, segment_duration_ms) = if let Some(lb) = latest_block {
+        let first = lb.attributions.first();
+        (
+            first
+                .map(|a| a.plan_name.clone())
+                .unwrap_or_else(|| "记录中".to_string()),
+            if lb.is_blacklisted {
+                "blacklisted".to_string()
+            } else {
+                first
+                    .map(|a| a.status.clone())
+                    .unwrap_or_else(|| "final".to_string())
+            },
+            lb.duration_ms,
+        )
+    } else {
+        ("等待记录".to_string(), "final".to_string(), 0)
+    };
+
+    let outbound_logs: Vec<OutboundLogDto> = outbound_raw
+        .into_iter()
+        .map(|row| OutboundLogDto {
+            id: format!("out_{}", row.id),
+            utc_ms: row.utc_ms.as_i64(),
+            time_range: "已记录时段".to_string(),
+            model: row.model,
+            mode: row.mode,
+            tokens: row.tokens,
+            estimated_cost_cny: (row.tokens as f64) * 0.000_001_6,
+            apps: vec!["已脱敏摘要".to_string()],
+            hints: vec![row.result_summary.clone()],
+            redacted_items: vec!["敏感路径与黑名单上下文已自动剥离".to_string()],
+            redacted_payload: row.redacted_payload,
+            result_summary: row.result_summary,
+        })
+        .collect();
+
+    Ok(AppSnapshotDto {
+        summary: DailySummaryDto {
+            date: date_iso,
+            total_ms,
+            identified_ms,
+            unidentified_ms,
+            blacklisted_ms,
+            possible_idle_ms,
+            tentative_ms,
+            by_category,
+        },
+        blocks: block_dtos,
+        plans: plan_dtos,
+        todos: todos_raw
+            .into_iter()
+            .map(|t| TodoDto {
+                id: t.id,
+                title: t.title,
+                due_date: t.due_date,
+                plan_id: t.plan_id,
+                completed: t.completed,
+            })
+            .collect(),
+        rule_cache: rule_cache
+            .entries()
+            .map(|e| RuleCacheEntryDto {
+                feature_key: e.feature_key.clone(),
+                plan_id: e.plan_id.clone(),
+                source: e.source.as_str().to_string(),
+                hit_count: e.hit_count,
+                status: e.status.as_str().to_string(),
+            })
+            .collect(),
+        outbound_logs,
+        activities,
+        heatmap,
+        settings: state.current_settings(),
+        widget: WidgetStateDto {
+            current_label,
+            current_status,
+            segment_duration_ms,
+            today_total_ms: total_ms,
+            top_plans,
+        },
+    })
+}
+
+fn position_widget_for_mode(win: &WebviewWindow, mode: &str, width: f64, height: f64) {
+    let monitor = win.current_monitor().ok().flatten();
+    let (screen_w, screen_h, scale) = monitor
+        .map(|m| {
+            let size = m.size();
+            (
+                f64::from(size.width),
+                f64::from(size.height),
+                m.scale_factor(),
+            )
+        })
+        .unwrap_or((1920.0, 1080.0, 1.0));
+
+    let logical_screen_w = screen_w / scale;
+    let logical_screen_h = screen_h / scale;
+
+    match mode {
+        "edge_dock" => {
+            let ear_w = 16.0;
+            let ear_h = 96.0;
+            let _ = win.set_size(LogicalSize::new(ear_w, ear_h));
+            let _ = win.set_position(LogicalPosition::new(
+                (logical_screen_w - ear_w).max(0.0),
+                ((logical_screen_h - ear_h) * 0.42).max(40.0),
+            ));
+            let _ = win.show();
+        }
+        "top_island" => {
+            let pill_w = 250.0;
+            let pill_h = 42.0;
+            let _ = win.set_size(LogicalSize::new(pill_w, pill_h));
+            let _ = win.set_position(LogicalPosition::new(
+                ((logical_screen_w - pill_w) / 2.0).max(0.0),
+                6.0,
+            ));
+            let _ = win.show();
+        }
+        "hotkey_only" => {
+            let _ = win.hide();
+        }
+        _ => {
+            // Default `free`: bottom-right desktop desk corner
+            let _ = win.set_size(LogicalSize::new(width, height));
+            let _ = win.set_position(LogicalPosition::new(
+                (logical_screen_w - width - 24.0).max(16.0),
+                (logical_screen_h - height - 68.0).max(16.0),
+            ));
+            let _ = win.show();
+        }
+    }
+}
+
+fn toggle_widget_visibility(app: &AppHandle) {
+    let state = app.state::<DesktopState>();
+    if let Some(win) = app.get_webview_window("widget") {
+        let visible = win.is_visible().unwrap_or(false);
+        if visible {
+            state.user_wants_visible.store(false, Ordering::SeqCst);
+            let _ = win.hide();
+        } else {
+            state.user_wants_visible.store(true, Ordering::SeqCst);
+            state.hidden_by_fullscreen.store(false, Ordering::SeqCst);
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+fn ensure_main_panel(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("main") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    WebviewWindowBuilder::new(
+        app,
+        "main",
+        WebviewUrl::App("index.html?window=main".into()),
+    )
+    .title("DriftGuard — 做过的事，连成一天。")
+    .inner_size(1120.0, 760.0)
+    .min_inner_size(780.0, 560.0)
+    .center()
+    .build()
+    .map_err(|e| format!("create main panel failed: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_app_snapshot(state: State<'_, DesktopState>) -> Result<AppSnapshotDto, String> {
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn add_todo(
+    state: State<'_, DesktopState>,
+    title: String,
+    plan_id: Option<String>,
+) -> Result<AppSnapshotDto, String> {
+    let storage = state.open_storage()?;
+    let (utc_ms, _) = now_utc_and_mono();
+    let date_iso = Local::now().date_naive().format("%Y-%m-%d").to_string();
+    let row = TodoRow {
+        id: format!("todo_{}", utc_ms.as_i64()),
+        title: title.trim().to_string(),
+        due_date: Some(date_iso),
+        plan_id,
+        completed: false,
+    };
+    storage
+        .upsert_todo(&row)
+        .map_err(|e| format!("upsert todo: {e}"))?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn toggle_todo(state: State<'_, DesktopState>, todo_id: String) -> Result<AppSnapshotDto, String> {
+    let storage = state.open_storage()?;
+    storage
+        .toggle_todo(&todo_id)
+        .map_err(|e| format!("toggle todo: {e}"))?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn add_plan(state: State<'_, DesktopState>, input: AddPlanInput) -> Result<AppSnapshotDto, String> {
+    let storage = state.open_storage()?;
+    let (utc_ms, _) = now_utc_and_mono();
+    let plan = Plan {
+        id: format!("plan_{}", utc_ms.as_i64()),
+        name: input.name.trim().to_string(),
+        description: input.description.trim().to_string(),
+        keywords: input.keywords,
+        repos: input.repos,
+        domains: input.domains,
+        archived: false,
+    };
+    storage
+        .upsert_plan(&plan)
+        .map_err(|e| format!("upsert plan: {e}"))?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn submit_correction(
+    state: State<'_, DesktopState>,
+    block_key: String,
+    plan_id: String,
+) -> Result<AppSnapshotDto, String> {
+    let storage = state.open_storage()?;
+    let (utc_ms, _) = now_utc_and_mono();
+    let corr = UserCorrection {
+        block_key,
+        plan_id: Some(plan_id),
+        created_utc_ms: utc_ms,
+        note: None,
+    };
+    storage
+        .insert_user_correction(&corr)
+        .map_err(|e| format!("insert correction: {e}"))?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn blacklist_rule_cache(
+    state: State<'_, DesktopState>,
+    feature_key: String,
+) -> Result<AppSnapshotDto, String> {
+    let storage = state.open_storage()?;
+    storage
+        .blacklist_rule_cache_key(&feature_key)
+        .map_err(|e| format!("blacklist rule cache: {e}"))?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn save_privacy_settings(
+    state: State<'_, DesktopState>,
+    partial: PrivacySettingsPatch,
+) -> Result<AppSnapshotDto, String> {
+    if let Ok(mut guard) = state.settings.lock() {
+        if let Some(v) = partial.outbound_level {
+            guard.outbound_level = v;
+        }
+        if let Some(v) = partial.blacklist_processes {
+            guard.blacklist_processes = v;
+        }
+        if let Some(v) = partial.blacklist_keywords {
+            guard.blacklist_keywords = v;
+        }
+        if let Some(v) = partial.text_model_base_url {
+            guard.text_model_base_url = v;
+        }
+        if let Some(v) = partial.text_model_name {
+            guard.text_model_name = v;
+        }
+        if let Some(v) = partial.vision_model_base_url {
+            guard.vision_model_base_url = v;
+        }
+        if let Some(v) = partial.vision_model_name {
+            guard.vision_model_name = v;
+        }
+        if let Some(v) = partial.retention_days {
+            guard.retention_days = v;
+        }
+        save_settings_file(&state.settings_path, &guard);
+    }
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+async fn open_main_panel(app: AppHandle) -> Result<(), String> {
+    // Must be `async fn`: creating a WebView2 window inside a synchronous command deadlocks on Windows.
+    ensure_main_panel(&app)
+}
+
+#[tauri::command]
+fn set_widget_dock_mode(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    mode: String,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if let Ok(mut g) = state.dock_mode.lock() {
+        *g = mode.clone();
+    }
+    state
+        .user_wants_visible
+        .store(mode != "hotkey_only", Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("widget") {
+        position_widget_for_mode(&win, &mode, width, height);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_widget_always_on_top(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("widget") {
+        let _ = win.set_always_on_top(enabled);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_widget_window(
+    app: AppHandle,
+    width: f64,
+    height: f64,
+    anchor_right: bool,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("widget") {
+        let _ = win.set_size(LogicalSize::new(width, height));
+        if anchor_right {
+            if let Ok(Some(monitor)) = win.current_monitor() {
+                let scale = monitor.scale_factor();
+                let screen_w = f64::from(monitor.size().width) / scale;
+                let cur_y = win
+                    .outer_position()
+                    .map(|p| f64::from(p.y))
+                    .unwrap_or(180.0);
+                let _ = win.set_position(PhysicalPosition::new(
+                    ((screen_w - width).max(0.0) * scale) as i32,
+                    cur_y as i32,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_widget_skin(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    _skin: String,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let mode = state
+        .dock_mode
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "free".to_string());
+    if mode == "free" {
+        if let Some(win) = app.get_webview_window("widget") {
+            let _ = win.set_size(LogicalSize::new(width, height));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_widget_drag(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("widget") {
+        let _ = win.start_dragging();
+    }
+    Ok(())
+}
+
+fn spawn_background_collector(db_path: PathBuf, rules: RulesConfig) {
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                warn!(%err, "failed to create background collector runtime");
+                return;
+            }
+        };
+
+        rt.block_on(async move {
+            let storage = match Storage::open(&db_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!(%err, "failed to open SQLite for collector");
+                    return;
+                }
+            };
+            let (tx, rx) = mpsc::channel::<SystemSignal>(256);
+            let _collector = match WinCollector::start(tx.clone()) {
+                Ok(c) => c,
+                Err(err) => {
+                    warn!(%err, "failed to start WinCollector");
+                    return;
+                }
+            };
+
+            let engine = CoreEngine::new(rules);
+            let probe = Arc::new(DesktopIdleProbe(WinIdleProbe::new()));
+            let runtime = Runtime::with_idle_probe(engine, storage, probe, tx);
+            if let Err(err) = runtime.run(rx).await {
+                warn!(%err, "DriftGuard runtime actor exited with error");
+            }
+        });
+    });
+}
+
+fn spawn_fullscreen_watcher(
+    app: AppHandle,
+    user_wants_visible: Arc<AtomicBool>,
+    hidden_by_fullscreen: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let fullscreen = is_fullscreen_app_active();
+        if let Some(win) = app.get_webview_window("widget") {
+            if fullscreen && user_wants_visible.load(Ordering::SeqCst) {
+                if !hidden_by_fullscreen.swap(true, Ordering::SeqCst) {
+                    let _ = win.hide();
+                }
+            } else if !fullscreen
+                && hidden_by_fullscreen.swap(false, Ordering::SeqCst)
+                && user_wants_visible.load(Ordering::SeqCst)
+            {
+                let _ = win.show();
+            }
+        }
+    });
+}
+
+/// Entry point called from `main.rs`.
+pub fn run() {
+    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+
+    let dir = data_dir();
+    let db_path = dir.join("driftguard.db");
+    let settings_path = dir.join("settings.json");
+    let pos_path = dir.join("widget_pos.json");
+    let rules = RulesConfig::from_toml_str(DEFAULT_RULES_TOML).unwrap_or_default();
+    let settings = load_settings_file(&settings_path);
+
+    let user_wants_visible = Arc::new(AtomicBool::new(true));
+    let hidden_by_fullscreen = Arc::new(AtomicBool::new(false));
+
+    spawn_background_collector(db_path.clone(), rules.clone());
+
+    let state = DesktopState {
+        db_path,
+        settings_path,
+        pos_path: pos_path.clone(),
+        rules,
+        settings: Mutex::new(settings),
+        user_wants_visible: Arc::clone(&user_wants_visible),
+        hidden_by_fullscreen: Arc::clone(&hidden_by_fullscreen),
+        dock_mode: Mutex::new("free".to_string()),
+    };
+
+    let res = tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(state)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // Restore user's last dragged position (or default to bottom-right on first launch)
+            if let Some(win) = app.get_webview_window("widget") {
+                if let Some(saved) = load_widget_pos(&pos_path) {
+                    let _ = win.set_size(LogicalSize::new(354.0, 266.0));
+                    let _ = win.set_position(PhysicalPosition::new(saved.x, saved.y));
+                    let _ = win.show();
+                } else {
+                    position_widget_for_mode(&win, "free", 354.0, 266.0);
+                }
+
+                // Persist any user drag immediately when in free-floating mode
+                let move_handle = handle.clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Moved(pos) = event {
+                        let st = move_handle.state::<DesktopState>();
+                        let is_free = st
+                            .dock_mode
+                            .lock()
+                            .map(|g| g.as_str() == "free")
+                            .unwrap_or(true);
+                        if is_free {
+                            save_widget_pos(&st.pos_path, SavedWidgetPos { x: pos.x, y: pos.y });
+                        }
+                    }
+                });
+            }
+
+            // Build system tray menu
+            let i_toggle =
+                MenuItem::with_id(app, "toggle", "显示 / 隐藏浮窗 (Alt+D)", true, None::<&str>)?;
+            let i_main = MenuItem::with_id(app, "open_main", "打开主面板", true, None::<&str>)?;
+            let i_free =
+                MenuItem::with_id(app, "dock_free", "停靠：桌面自由摆件", true, None::<&str>)?;
+            let i_edge =
+                MenuItem::with_id(app, "dock_edge", "停靠：右侧磁吸贴边", true, None::<&str>)?;
+            let i_top = MenuItem::with_id(app, "dock_top", "停靠：顶部灵动岛", true, None::<&str>)?;
+            let i_hotkey =
+                MenuItem::with_id(app, "dock_hotkey", "停靠：仅热键呼出", true, None::<&str>)?;
+            let i_quit = MenuItem::with_id(app, "quit", "退出 DriftGuard", true, None::<&str>)?;
+
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &i_toggle, &i_main, &i_free, &i_edge, &i_top, &i_hotkey, &i_quit,
+                ],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("DriftGuard — 做过的事，连成一天。")
+                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                    "toggle" => toggle_widget_visibility(app_handle),
+                    "open_main" => {
+                        let handle = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = ensure_main_panel(&handle) {
+                                warn!(%err, "failed to open main panel from tray");
+                            }
+                        });
+                    }
+                    "dock_free" => {
+                        if let Some(w) = app_handle.get_webview_window("widget") {
+                            position_widget_for_mode(&w, "free", 354.0, 266.0);
+                        }
+                    }
+                    "dock_edge" => {
+                        if let Some(w) = app_handle.get_webview_window("widget") {
+                            position_widget_for_mode(&w, "edge_dock", 354.0, 266.0);
+                        }
+                    }
+                    "dock_top" => {
+                        if let Some(w) = app_handle.get_webview_window("widget") {
+                            position_widget_for_mode(&w, "top_island", 354.0, 266.0);
+                        }
+                    }
+                    "dock_hotkey" => {
+                        if let Some(w) = app_handle.get_webview_window("widget") {
+                            position_widget_for_mode(&w, "hotkey_only", 354.0, 266.0);
+                        }
+                    }
+                    "quit" => app_handle.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_widget_visibility(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
+
+            // Register global shortcut Alt+D
+            let alt_d = Shortcut::new(Some(Modifiers::ALT), Code::KeyD);
+            let _ = app
+                .global_shortcut()
+                .on_shortcut(alt_d, |app_handle, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_widget_visibility(app_handle);
+                    }
+                });
+
+            // Auto-hide widget during exclusive fullscreen apps/games/presentations
+            spawn_fullscreen_watcher(
+                handle,
+                Arc::clone(&user_wants_visible),
+                Arc::clone(&hidden_by_fullscreen),
+            );
+
+            info!("DriftGuard desktop app initialized");
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_snapshot,
+            add_todo,
+            toggle_todo,
+            add_plan,
+            submit_correction,
+            blacklist_rule_cache,
+            save_privacy_settings,
+            open_main_panel,
+            set_widget_dock_mode,
+            set_widget_always_on_top,
+            resize_widget_window,
+            sync_widget_skin,
+            start_widget_drag,
+        ])
+        .run(tauri::generate_context!());
+
+    if let Err(err) = res {
+        warn!(%err, "DriftGuard desktop exited with error");
+    }
+}

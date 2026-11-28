@@ -30,6 +30,15 @@ const MIGRATIONS: &[(&str, &str)] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoRow {
+    pub id: String,
+    pub title: String,
+    pub due_date: Option<String>,
+    pub plan_id: Option<String>,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundLogRow {
     pub id: i64,
     pub utc_ms: UtcMs,
@@ -564,6 +573,63 @@ impl Storage {
         } else {
             Ok((0, 0))
         }
+    }
+
+    pub fn upsert_todo(&self, todo: &TodoRow) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO todo (id, title, due_date, plan_id, completed)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                due_date = excluded.due_date,
+                plan_id = excluded.plan_id,
+                completed = excluded.completed",
+            params![
+                todo.id,
+                todo.title,
+                todo.due_date.as_deref(),
+                todo.plan_id.as_deref(),
+                i32::from(todo.completed),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_todos(&self) -> Result<Vec<TodoRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, due_date, plan_id, completed FROM todo ORDER BY completed ASC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let done: i32 = row.get(4)?;
+            Ok(TodoRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                due_date: row.get(2)?,
+                plan_id: row.get(3)?,
+                completed: done != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn toggle_todo(&self, todo_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE todo SET completed = CASE WHEN completed = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![todo_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn blacklist_rule_cache_key(&self, feature_key: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE rule_cache SET status = 'blacklisted' WHERE feature_key = ?1",
+            params![feature_key],
+        )?;
+        Ok(())
     }
 }
 

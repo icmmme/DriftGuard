@@ -1,14 +1,209 @@
 import type {
+  ActivityBreakdownItemDto,
   AppSnapshot,
   BuiltBlockDto,
+  HeatmapDayDto,
   OutboundPrivacyLevel,
   PlanDto,
   PrivacySettingsDto,
   TodoDto,
 } from "../types/ledger";
+import { isTauriRuntime, tauriInvoke } from "./tauri";
 
 const BASE_DAY = new Date(2026, 10, 28, 9, 0, 0, 0).getTime();
 const MIN = 60_000;
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function formatDateIso(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+/** Deterministic 24-week (168-day) mock history ending on 2026-11-28 with realistic 4-level spread. */
+function buildMockHeatmap(todayProdMs: number, todayInterviewMs: number, todayTotalMs: number): HeatmapDayDto[] {
+  const days: HeatmapDayDto[] = [];
+  const end = new Date(2026, 10, 28);
+
+  for (let offset = 167; offset >= 0; offset -= 1) {
+    const d = new Date(end);
+    d.setDate(end.getDate() - offset);
+    const iso = formatDateIso(d);
+
+    if (offset === 0) {
+      days.push({
+        date: iso,
+        total_ms: todayTotalMs,
+        by_plan: { prod: todayProdMs, interview: todayInterviewMs },
+      });
+      continue;
+    }
+
+    const dow = d.getDay();
+    const seed = (offset * 41 + d.getDate() * 17 + (d.getMonth() + 1) * 11) % 100;
+    const isRestDay = (dow === 0 && seed < 55) || (dow === 6 && seed < 28) || seed < 14;
+
+    if (isRestDay) {
+      days.push({ date: iso, total_ms: 0, by_plan: {} });
+      continue;
+    }
+
+    // Spread realistically across light (30-60m), medium (70-130m), solid (140-210m), deep (220-320m)
+    const wave = Math.sin(offset / 9) * 0.5 + 0.5;
+    const intensity = (seed / 100) * 0.65 + wave * 0.35;
+    const totalMins = Math.round(25 + intensity * 260);
+    const prodShare = 0.45 + ((seed % 5) * 0.08);
+    const interviewShare = seed % 3 === 0 ? 0 : 0.22 + ((seed % 4) * 0.05);
+    const prodMs = Math.round(totalMins * prodShare) * MIN;
+    const interviewMs = Math.round(totalMins * interviewShare) * MIN;
+    const totalMs = Math.max(prodMs + interviewMs, totalMins * MIN);
+
+    days.push({
+      date: iso,
+      total_ms: totalMs,
+      by_plan: {
+        ...(prodMs > 0 ? { prod: prodMs } : {}),
+        ...(interviewMs > 0 ? { interview: interviewMs } : {}),
+      },
+    });
+  }
+
+  return days;
+}
+
+/**
+ * Simulates Rust-side ledger aggregation so React stays strictly zero-accounting.
+ * Invariant: identified_ms + unidentified_ms + blacklisted_ms === total_ms,
+ * and sum(by_category) === total_ms.
+ */
+function recomputeMockSnapshot(draft: AppSnapshot): AppSnapshot {
+  const planTodayMs = new Map<string, number>();
+  for (const plan of draft.plans) {
+    planTodayMs.set(plan.id, 0);
+  }
+
+  let totalMs = 0;
+  let identifiedMs = 0;
+  let unidentifiedMs = 0;
+  let blacklistedMs = 0;
+  let tentativeMs = 0;
+  const byCategory: Record<string, number> = {};
+
+  const blockAttrMap = new Map<string, { plan_id: string; plan_name: string; unidentified: boolean }>();
+
+  for (const block of draft.blocks) {
+    totalMs += block.duration_ms;
+
+    const firstAttr = block.attributions[0];
+    blockAttrMap.set(block.block_key, {
+      plan_id: block.is_blacklisted ? "blacklisted" : firstAttr?.plan_id ?? "unidentified",
+      plan_name: block.is_blacklisted ? "仅计时" : firstAttr?.plan_name ?? "待归类",
+      unidentified: Boolean(block.unidentified || firstAttr?.plan_id === "unidentified"),
+    });
+
+    if (block.is_blacklisted) {
+      blacklistedMs += block.duration_ms;
+      byCategory["仅计时（黑名单）"] =
+        (byCategory["仅计时（黑名单）"] ?? 0) + block.duration_ms;
+      continue;
+    }
+
+    for (const attr of block.attributions) {
+      if (attr.plan_id === "unidentified") {
+        unidentifiedMs += attr.duration_ms;
+        byCategory["待归类时间"] = (byCategory["待归类时间"] ?? 0) + attr.duration_ms;
+      } else {
+        identifiedMs += attr.duration_ms;
+        byCategory[attr.plan_name] = (byCategory[attr.plan_name] ?? 0) + attr.duration_ms;
+        if (planTodayMs.has(attr.plan_id)) {
+          planTodayMs.set(
+            attr.plan_id,
+            (planTodayMs.get(attr.plan_id) ?? 0) + attr.duration_ms
+          );
+        }
+      }
+
+      if (attr.status === "tentative") {
+        tentativeMs += attr.duration_ms;
+      }
+    }
+  }
+
+  const baseNonTodayTotals = new Map<string, number>([
+    ["prod", 1740 * MIN],
+    ["interview", 870 * MIN],
+  ]);
+
+  const plans = draft.plans.map((p) => {
+    const today = planTodayMs.get(p.id) ?? 0;
+    const prevTotal = baseNonTodayTotals.get(p.id) ?? Math.max(0, p.total_ms - p.today_ms);
+    return {
+      ...p,
+      today_ms: today,
+      total_ms: prevTotal + today,
+    };
+  });
+
+  const activities = draft.activities.map((item) => {
+    const synced = blockAttrMap.get(item.block_key);
+    if (!synced) return item;
+    return {
+      ...item,
+      plan_id: synced.plan_id,
+      plan_name: synced.plan_name,
+      is_unidentified: synced.unidentified,
+    };
+  });
+
+  const heatmap = draft.heatmap.map((day) =>
+    day.date === draft.summary.date
+      ? {
+          ...day,
+          total_ms: totalMs,
+          by_plan: Object.fromEntries(
+            plans.filter((p) => p.today_ms > 0).map((p) => [p.id, p.today_ms])
+          ),
+        }
+      : day
+  );
+
+  const latestBlock = draft.blocks[draft.blocks.length - 1];
+  const latestAttr = latestBlock?.attributions[0];
+  const widgetStatus: AppSnapshot["widget"]["current_status"] = latestBlock?.is_blacklisted
+    ? "blacklisted"
+    : latestAttr?.status === "tentative"
+    ? "tentative"
+    : "final";
+
+  const topPlans = [...plans]
+    .sort((a, b) => b.today_ms - a.today_ms)
+    .slice(0, 3)
+    .map((p) => ({ id: p.id, name: p.name, today_ms: p.today_ms }));
+
+  return {
+    ...draft,
+    plans,
+    activities,
+    heatmap,
+    summary: {
+      ...draft.summary,
+      total_ms: totalMs,
+      identified_ms: identifiedMs,
+      unidentified_ms: unidentifiedMs,
+      blacklisted_ms: blacklistedMs,
+      tentative_ms: tentativeMs,
+      by_category: byCategory,
+    },
+    widget: {
+      current_label: latestAttr ? latestAttr.plan_name : "未识别活动",
+      current_status: widgetStatus,
+      segment_duration_ms: latestBlock ? latestBlock.duration_ms : 0,
+      today_total_ms: totalMs,
+      top_plans: topPlans,
+    },
+  };
+}
 
 function createInitialSnapshot(): AppSnapshot {
   const plans: PlanDto[] = [
@@ -34,21 +229,29 @@ function createInitialSnapshot(): AppSnapshot {
     },
   ];
 
+  const k1 = `${BASE_DAY}:2700000`;
+  const k2 = `${BASE_DAY + 45 * MIN}:480000`;
+  const k3 = `${BASE_DAY + 53 * MIN}:2100000`;
+  const k4 = `${BASE_DAY + 88 * MIN}:600000`;
+  const k5 = `${BASE_DAY + 98 * MIN}:1200000`;
+  const k6 = `${BASE_DAY + 138 * MIN}:3000000`;
+
+  // 09:00 -> 12:08 wall clock: 168m active + 20m idle gap (10:58 - 11:18)
   const blocks: BuiltBlockDto[] = [
     {
-      block_key: `${BASE_DAY}:1000`,
+      block_key: k1,
       start_utc_ms: BASE_DAY,
-      end_utc_ms: BASE_DAY + 48 * MIN,
-      duration_ms: 48 * MIN,
+      end_utc_ms: BASE_DAY + 45 * MIN,
+      duration_ms: 45 * MIN,
       attributions: [
         {
           plan_id: "prod",
           plan_name: "个人产品",
-          duration_ms: 48 * MIN,
+          duration_ms: 45 * MIN,
           status: "final",
           source: "rule",
-          confidence: 0.95,
-          evidence: "命中工作区 Timanage（VS Code）",
+          confidence: 0.96,
+          evidence: "命中工作区 Timanage（VS Code）与仓库规则",
         },
       ],
       interleave_summary: [
@@ -58,23 +261,14 @@ function createInitialSnapshot(): AppSnapshot {
           switch_count: 2,
         },
       ],
-      segment_count: 6,
+      segment_count: 5,
     },
     {
-      block_key: `${BASE_DAY + 48 * MIN}:2880000`,
-      start_utc_ms: BASE_DAY + 48 * MIN,
-      end_utc_ms: BASE_DAY + 84 * MIN,
-      duration_ms: 36 * MIN,
+      block_key: k2,
+      start_utc_ms: BASE_DAY + 45 * MIN,
+      end_utc_ms: BASE_DAY + 53 * MIN,
+      duration_ms: 8 * MIN,
       attributions: [
-        {
-          plan_id: "prod",
-          plan_name: "个人产品",
-          duration_ms: 28 * MIN,
-          status: "tentative",
-          source: "text_llm",
-          confidence: 0.84,
-          evidence: "编辑器与 docs.rs/rusqlite 连续活动块推理",
-        },
         {
           plan_id: "category:沟通协作",
           plan_name: "沟通协作",
@@ -82,22 +276,80 @@ function createInitialSnapshot(): AppSnapshot {
           status: "final",
           source: "rule",
           confidence: 0.98,
-          evidence: "高频切屏超过防洗白阈值（9次切换），独立拆出",
+          evidence: "高频切屏超过防洗白双门槛（9次切换），独立拆出为沟通协作",
         },
       ],
       interleave_summary: [
         {
-          label: "沟通协作",
+          label: "微信 / 邮件",
           duration_ms: 8 * MIN,
           switch_count: 9,
         },
       ],
-      segment_count: 19,
+      segment_count: 9,
     },
     {
-      block_key: `${BASE_DAY + 150 * MIN}:9000000`,
-      start_utc_ms: BASE_DAY + 150 * MIN,
-      end_utc_ms: BASE_DAY + 200 * MIN,
+      block_key: k3,
+      start_utc_ms: BASE_DAY + 53 * MIN,
+      end_utc_ms: BASE_DAY + 88 * MIN,
+      duration_ms: 35 * MIN,
+      attributions: [
+        {
+          plan_id: "prod",
+          plan_name: "个人产品",
+          duration_ms: 35 * MIN,
+          status: "final",
+          source: "cache",
+          confidence: 0.92,
+          evidence: "命中活跃规则缓存 workspace:timanage 与 docs.rs/rusqlite",
+        },
+      ],
+      interleave_summary: [],
+      segment_count: 4,
+    },
+    {
+      block_key: k4,
+      start_utc_ms: BASE_DAY + 88 * MIN,
+      end_utc_ms: BASE_DAY + 98 * MIN,
+      duration_ms: 10 * MIN,
+      unidentified: true,
+      attributions: [
+        {
+          plan_id: "unidentified",
+          plan_name: "待归类时间",
+          duration_ms: 10 * MIN,
+          status: "tentative",
+          source: "lexical_match",
+          confidence: 0.42,
+          evidence: "浏览器多标签阅读架构文章（zhihu.com / blog），置信度未达自动归入阈值",
+        },
+      ],
+      interleave_summary: [],
+      segment_count: 3,
+    },
+    {
+      block_key: k5,
+      start_utc_ms: BASE_DAY + 98 * MIN,
+      end_utc_ms: BASE_DAY + 118 * MIN,
+      duration_ms: 20 * MIN,
+      attributions: [
+        {
+          plan_id: "prod",
+          plan_name: "个人产品",
+          duration_ms: 20 * MIN,
+          status: "tentative",
+          source: "text_llm",
+          confidence: 0.84,
+          evidence: "文本模型基于 Rust 编译与 SQLite 迁移上下文暂定归入",
+        },
+      ],
+      interleave_summary: [],
+      segment_count: 3,
+    },
+    {
+      block_key: k6,
+      start_utc_ms: BASE_DAY + 138 * MIN,
+      end_utc_ms: BASE_DAY + 188 * MIN,
       duration_ms: 50 * MIN,
       attributions: [
         {
@@ -113,44 +365,64 @@ function createInitialSnapshot(): AppSnapshot {
       interleave_summary: [],
       segment_count: 4,
     },
+  ];
+
+  // Granular "what specifically took time today" items summing to 168m
+  const activities: ActivityBreakdownItemDto[] = [
     {
-      block_key: `${BASE_DAY + 205 * MIN}:12300000`,
-      start_utc_ms: BASE_DAY + 205 * MIN,
-      end_utc_ms: BASE_DAY + 215 * MIN,
-      duration_ms: 10 * MIN,
-      attributions: [
-        {
-          plan_id: "category:仅计时（黑名单）",
-          plan_name: "仅计时（黑名单）",
-          duration_ms: 10 * MIN,
-          status: "final",
-          source: "rule",
-          confidence: 1.0,
-          evidence: "命中进程黑名单（keepassxc.exe），未读取内容",
-        },
-      ],
-      interleave_summary: [],
-      segment_count: 1,
-      is_blacklisted: true,
+      id: "act_1",
+      app: "VS Code",
+      detail: "Timanage · Rust 核心账本与测试",
+      duration_ms: 68 * MIN,
+      plan_id: "prod",
+      plan_name: "个人产品",
+      block_key: k1,
     },
     {
-      block_key: `${BASE_DAY + 220 * MIN}:13200000`,
-      start_utc_ms: BASE_DAY + 220 * MIN,
-      end_utc_ms: BASE_DAY + 244 * MIN,
-      duration_ms: 24 * MIN,
-      attributions: [
-        {
-          plan_id: "prod",
-          plan_name: "个人产品",
-          duration_ms: 24 * MIN,
-          status: "tentative",
-          source: "cache",
-          confidence: 0.9,
-          evidence: "命中活跃规则缓存 workspace:timanage",
-        },
-      ],
-      interleave_summary: [],
-      segment_count: 2,
+      id: "act_2",
+      app: "Chrome",
+      detail: "leetcode.cn · LRU Cache 与并发锁",
+      duration_ms: 36 * MIN,
+      plan_id: "interview",
+      plan_name: "面试准备",
+      block_key: k6,
+    },
+    {
+      id: "act_3",
+      app: "Chrome",
+      detail: "docs.rs/rusqlite · SQLite WAL 文档",
+      duration_ms: 32 * MIN,
+      plan_id: "prod",
+      plan_name: "个人产品",
+      block_key: k3,
+    },
+    {
+      id: "act_4",
+      app: "Notion",
+      detail: "系统设计笔记 · 高并发限流",
+      duration_ms: 14 * MIN,
+      plan_id: "interview",
+      plan_name: "面试准备",
+      block_key: k6,
+    },
+    {
+      id: "act_5",
+      app: "Chrome",
+      detail: "zhihu.com · 桌面端架构讨论帖",
+      duration_ms: 10 * MIN,
+      plan_id: "unidentified",
+      plan_name: "待归类",
+      block_key: k4,
+      is_unidentified: true,
+    },
+    {
+      id: "act_6",
+      app: "微信 / 邮件",
+      detail: "消息回复与日常沟通",
+      duration_ms: 8 * MIN,
+      plan_id: "category:沟通协作",
+      plan_name: "沟通协作",
+      block_key: k2,
     },
   ];
 
@@ -205,23 +477,33 @@ function createInitialSnapshot(): AppSnapshot {
   const outbound_logs = [
     {
       id: "out_1",
-      utc_ms: BASE_DAY + 85 * MIN,
+      utc_ms: BASE_DAY + 119 * MIN,
+      time_range: "10:38 – 10:58（20 分钟）",
       model: "deepseek-chat",
       mode: "text" as const,
       tokens: 1420,
+      estimated_cost_cny: 0.0024,
+      apps: ["VS Code", "Chrome"],
+      hints: ["docs.rs/rusqlite", "SQLite WAL busy_timeout"],
+      redacted_items: ["本地路径与会话编号已自动遮挡"],
       redacted_payload:
-        '{"block":"09:48-10:24","apps":["code.exe","chrome.exe"],"hints":["docs.rs/rusqlite","SQLite WAL busy_timeout [REDACTED_ID]"]}',
-      result_summary: "归入「个人产品」(置信度 0.84)",
+        '{"block":"10:38-10:58","apps":["code.exe","chrome.exe"],"hints":["docs.rs/rusqlite","SQLite WAL busy_timeout [REDACTED_ID]"]}',
+      result_summary: "暂定归入「个人产品」（把握度 84%）",
     },
     {
       id: "out_2",
-      utc_ms: BASE_DAY + 202 * MIN,
+      utc_ms: BASE_DAY + 188 * MIN,
+      time_range: "11:18 – 12:08（50 分钟）",
       model: "deepseek-chat",
       mode: "text" as const,
       tokens: 980,
+      estimated_cost_cny: 0.0016,
+      apps: ["Chrome", "Notion"],
+      hints: ["leetcode.cn/problems/lru-cache", "系统设计笔记"],
+      redacted_items: ["未包含账号邮箱与正文片段"],
       redacted_payload:
-        '{"block":"11:30-12:20","apps":["chrome.exe"],"hints":["leetcode.cn/problems/lru-cache","系统设计笔记"]}',
-      result_summary: "归入「面试准备」(置信度 0.92)",
+        '{"block":"11:18-12:08","apps":["chrome.exe","notion.exe"],"hints":["leetcode.cn/problems/lru-cache","系统设计笔记"]}',
+      result_summary: "归入「面试准备」（把握度 95%）",
     },
   ];
 
@@ -236,39 +518,33 @@ function createInitialSnapshot(): AppSnapshot {
     retention_days: 30,
   };
 
-  return {
+  return recomputeMockSnapshot({
     summary: {
       date: "2026-11-28",
       total_ms: 168 * MIN,
-      identified_ms: 150 * MIN,
-      unidentified_ms: 0,
-      blacklisted_ms: 10 * MIN,
-      possible_idle_ms: 8 * MIN,
-      tentative_ms: 52 * MIN,
-      by_category: {
-        个人产品: 100 * MIN,
-        面试准备: 50 * MIN,
-        沟通协作: 8 * MIN,
-        "仅计时（黑名单）": 10 * MIN,
-      },
+      identified_ms: 158 * MIN,
+      unidentified_ms: 10 * MIN,
+      blacklisted_ms: 0,
+      possible_idle_ms: 20 * MIN,
+      tentative_ms: 30 * MIN,
+      by_category: {},
     },
     blocks,
     plans,
     todos,
     rule_cache,
     outbound_logs,
+    activities,
+    heatmap: buildMockHeatmap(100 * MIN, 50 * MIN, 168 * MIN),
     settings,
     widget: {
-      current_label: "个人产品",
-      current_status: "tentative",
-      segment_duration_ms: 24 * MIN,
+      current_label: "面试准备",
+      current_status: "final",
+      segment_duration_ms: 50 * MIN,
       today_total_ms: 168 * MIN,
-      top_plans: [
-        { id: "prod", name: "个人产品", today_ms: 100 * MIN },
-        { id: "interview", name: "面试准备", today_ms: 50 * MIN },
-      ],
+      top_plans: [],
     },
-  };
+  });
 }
 
 let state: AppSnapshot = createInitialSnapshot();
@@ -279,12 +555,18 @@ function cloneState(): AppSnapshot {
 
 export const bridge = {
   async getSnapshot(): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("get_app_snapshot");
+    }
     return cloneState();
   },
 
   async addTodo(title: string, planId: string | null): Promise<AppSnapshot> {
     const trimmed = title.trim();
-    if (!trimmed) return cloneState();
+    if (!trimmed) return this.getSnapshot();
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("add_todo", { title: trimmed, planId });
+    }
     state.todos.unshift({
       id: `todo_${Date.now()}`,
       title: trimmed,
@@ -296,6 +578,9 @@ export const bridge = {
   },
 
   async toggleTodo(todoId: string): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("toggle_todo", { todoId });
+    }
     state.todos = state.todos.map((t) =>
       t.id === todoId ? { ...t, completed: !t.completed } : t
     );
@@ -309,6 +594,9 @@ export const bridge = {
     domains: string[];
     keywords: string[];
   }): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("add_plan", { input });
+    }
     const id = `plan_${Date.now()}`;
     state.plans.push({
       id,
@@ -320,16 +608,26 @@ export const bridge = {
       today_ms: 0,
       total_ms: 0,
     });
+    state = recomputeMockSnapshot(state);
     return cloneState();
   },
 
   async submitCorrection(blockKey: string, planId: string): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("submit_correction", { blockKey, planId });
+    }
     const targetPlan = state.plans.find((p) => p.id === planId);
-    const label = targetPlan ? targetPlan.name : planId;
+    const label = targetPlan
+      ? targetPlan.name
+      : planId.startsWith("category:")
+      ? planId.slice("category:".length)
+      : planId;
+
     state.blocks = state.blocks.map((b) => {
       if (b.block_key !== blockKey) return b;
       return {
         ...b,
+        unidentified: false,
         attributions: [
           {
             plan_id: planId,
@@ -338,15 +636,19 @@ export const bridge = {
             status: "final",
             source: "user_correction",
             confidence: 1.0,
-            evidence: "用户在时间线手动修正（已锁定覆盖自动归属）",
+            evidence: "用户手动修正归属（已锁定，优先级最高）",
           },
         ],
       };
     });
+    state = recomputeMockSnapshot(state);
     return cloneState();
   },
 
   async blacklistRuleCache(featureKey: string): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("blacklist_rule_cache", { featureKey });
+    }
     state.rule_cache = state.rule_cache.map((r) =>
       r.feature_key === featureKey ? { ...r, status: "blacklisted" } : r
     );
@@ -356,6 +658,9 @@ export const bridge = {
   async savePrivacySettings(
     partial: Partial<PrivacySettingsDto> & { outbound_level?: OutboundPrivacyLevel }
   ): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("save_privacy_settings", { partial });
+    }
     state.settings = { ...state.settings, ...partial };
     return cloneState();
   },

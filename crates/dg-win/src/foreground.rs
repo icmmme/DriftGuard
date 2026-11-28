@@ -6,6 +6,9 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
@@ -106,4 +109,21 @@ fn read_process_basename(pid: u32) -> Option<String> {
         .file_name()
         .and_then(|n| n.to_str())
         .map(ToOwned::to_owned)
+}
+
+/// Returns `true` when Windows reports an exclusive fullscreen app, game, or presentation mode,
+/// allowing the desktop floating widget to auto-hide silently without interrupting the user.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn is_fullscreen_app_active() -> bool {
+    // SAFETY: `SHQueryUserNotificationState` takes no raw pointers outside the wrapper and
+    // returns `Result<QUERY_USER_NOTIFICATION_STATE>`.
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) => {
+            state == QUNS_BUSY
+                || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE
+        }
+        Err(_) => false,
+    }
 }

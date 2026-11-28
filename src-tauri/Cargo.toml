@@ -1,0 +1,33 @@
+[package]
+name = "driftguard-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "driftguard_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono.workspace = true
+dg-core = { path = "../crates/dg-core" }
+dg-runtime = { path = "../crates/dg-runtime" }
+dg-storage = { path = "../crates/dg-storage" }
+dg-win = { path = "../crates/dg-win" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
+[lints]
+workspace = true

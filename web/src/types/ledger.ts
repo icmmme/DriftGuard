@@ -48,6 +48,7 @@ export interface BuiltBlockDto {
   segment_count: number;
   is_idle?: boolean;
   is_blacklisted?: boolean;
+  unidentified?: boolean;
 }
 
 export interface PlanDto {
@@ -80,11 +81,33 @@ export interface RuleCacheEntryDto {
 export interface OutboundLogDto {
   id: string;
   utc_ms: number;
+  time_range: string;
   model: string;
   mode: "text" | "vision";
   tokens: number;
+  estimated_cost_cny: number;
+  apps: string[];
+  hints: string[];
+  redacted_items: string[];
   redacted_payload: string;
   result_summary: string;
+}
+
+export interface ActivityBreakdownItemDto {
+  id: string;
+  app: string;
+  detail: string;
+  duration_ms: number;
+  plan_id: string;
+  plan_name: string;
+  block_key: string;
+  is_unidentified?: boolean;
+}
+
+export interface HeatmapDayDto {
+  date: string; // YYYY-MM-DD
+  total_ms: number;
+  by_plan: Record<string, number>;
 }
 
 export interface PrivacySettingsDto {
@@ -113,6 +136,8 @@ export interface AppSnapshot {
   todos: TodoDto[];
   rule_cache: RuleCacheEntryDto[];
   outbound_logs: OutboundLogDto[];
+  activities: ActivityBreakdownItemDto[];
+  heatmap: HeatmapDayDto[];
   settings: PrivacySettingsDto;
   widget: WidgetStateDto;
 }
@@ -129,6 +154,31 @@ export function formatDurationMs(ms: number): string {
     return `${mins}m`;
   }
   return `${secs}s`;
+}
+
+export function formatDurationZh(ms: number): {
+  hours: number;
+  mins: number;
+  text: string;
+} {
+  const totalMins = Math.max(0, Math.round(ms / 60_000));
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  const text = hours > 0 ? `${hours}时 ${mins}分` : `${mins}分`;
+  return { hours, mins, text };
+}
+
+export function formatMinutesZh(ms: number): string {
+  const totalMins = Math.max(0, Math.round(ms / 60_000));
+  return `${totalMins} 分钟`;
+}
+
+export function formatShortDate(dateIso: string): string {
+  const parts = dateIso.split("-");
+  if (parts.length === 3) {
+    return `${Number(parts[1])} / ${Number(parts[2])}`;
+  }
+  return dateIso;
 }
 
 export function formatLocalTime(utcMs: number): string {
