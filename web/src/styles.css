@@ -1010,6 +1010,107 @@ button.dg-row.is-unknown:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 196px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.dg-drawer::-webkit-scrollbar {
+  width: 4px;
+}
+
+.dg-drawer::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+.plan-pick-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: var(--radius-control);
+  background: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+}
+
+.plan-pick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.plan-pick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.plan-pick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.plan-pick-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.plan-pick-chip.is-picked {
+  background: var(--ink-primary);
+  color: var(--bg-card);
+  border-color: var(--ink-primary);
+}
+
+.plan-pick-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 190px;
+}
+
+.plan-pick-dur {
+  font-size: 11px;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.plan-adv-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: none;
+  border: none;
+  padding: 4px 0;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+  align-self: flex-start;
+}
+
+.plan-adv-toggle:hover {
+  color: var(--ink-primary);
+}
+
+.plan-adv-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-card);
+  border: 1px dashed var(--border-hairline);
 }
 
 .dg-drawer-head {

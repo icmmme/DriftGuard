@@ -207,25 +207,60 @@ pub fn classify_activity(
         }
     }
 
-    // 4. Generic application rules
+    // 4. Generic application rules (objective software-type layer, separate from user plans)
     let title_str = ctx.raw_title.as_deref().unwrap_or("");
     if let Some(rule_match) = rules.match_rule(ctx.process_name.as_deref(), title_str) {
+        let app_hint = ctx
+            .process_name
+            .as_deref()
+            .map(|p| p.strip_suffix(".exe").unwrap_or(p))
+            .unwrap_or(&rule_match.rule_id);
+        let evidence = format!("{} · {}", rule_match.category, app_hint);
         return MatchDecision {
             kind: MatchKind::CategoryOnly {
                 category: rule_match.category,
-                rule_id: Some(rule_match.rule_id.clone()),
+                rule_id: Some(rule_match.rule_id),
             },
             source: AttributionSource::Rule,
             confidence: 0.80,
-            evidence: format!("matched generic rule '{}'", rule_match.rule_id),
+            evidence,
         };
     }
+
+    // 5. Fallback for niche apps with a known process name: group under "其他应用"
+    // rather than nagging the user with "待归类", while keeping true unknowns honest.
+    if let Some(proc_name) = ctx.process_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        let app = proc_name.strip_suffix(".exe").unwrap_or(proc_name);
+        let evidence = match ctx.raw_title.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(title) => {
+                let short_title: String = title.chars().take(28).collect();
+                format!("{app} · {short_title}")
+            }
+            None => format!("其他应用 · {app}"),
+        };
+        return MatchDecision {
+            kind: MatchKind::CategoryOnly {
+                category: "其他应用".to_string(),
+                rule_id: None,
+            },
+            source: AttributionSource::Rule,
+            confidence: 0.55,
+            evidence,
+        };
+    }
+
+    let fallback_evidence = ctx
+        .raw_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|t| t.chars().take(32).collect())
+        .unwrap_or_else(|| "其他窗口片段".to_string());
 
     MatchDecision {
         kind: MatchKind::Unidentified,
         source: AttributionSource::Rule,
         confidence: 0.0,
-        evidence: "no matching plan or generic rule".to_string(),
+        evidence: fallback_evidence,
     }
 }
 

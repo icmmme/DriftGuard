@@ -227,4 +227,5 @@ export interface WidgetConceptProps {
   onAddTodo: (title: string, planId: string | null) => void;
   onToggleTodo: (todoId: string) => void;
   onOpenMainPanel?: () => void;
+  onDrawerOpenChange?: (open: boolean) => void;
 }

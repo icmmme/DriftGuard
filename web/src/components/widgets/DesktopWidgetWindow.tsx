@@ -17,7 +17,7 @@ interface DesktopWidgetWindowProps extends WidgetConceptProps {
 }
 
 const INTERACTIVE_SELECTOR =
-  'button, input, select, textarea, a, [role="button"], .dg-dial-arc, .wc-chrono-arc';
+  'button, input, select, textarea, a, [role="button"], .dg-dial-arc, .wc-chrono-arc, .dg-drawer, .dg-theme-menu';
 
 /**
  * Dedicated transparent frameless view rendered when Tauri opens `?window=widget`.
@@ -89,6 +89,11 @@ export function DesktopWidgetWindow({
     );
   }
 
+  const handleDrawerOpenChange = (open: boolean) => {
+    if (!expanded) return;
+    onNotifyDockExpanded(true, fullW, open ? fullH + 220 : fullH);
+  };
+
   return (
     <div
       className="desktop-widget-root"
@@ -99,7 +104,10 @@ export function DesktopWidgetWindow({
         }
       }}
     >
-      {renderConceptWidget(activeConcept, widgetProps)}
+      {renderConceptWidget(activeConcept, {
+        ...widgetProps,
+        onDrawerOpenChange: handleDrawerOpenChange,
+      })}
     </div>
   );
 }

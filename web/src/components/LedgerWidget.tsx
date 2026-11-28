@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
+  ArrowUpRight,
   Check,
   CheckSquare,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   Eye,
   EyeOff,
@@ -25,7 +25,6 @@ import { formatDurationZh, formatLocalTime } from "../types/ledger";
 import { CorrectionChips } from "./ledger/CorrectionChips";
 import { DayDial } from "./ledger/DayDial";
 import {
-  blockTone,
   isRoutineCategory,
   maskPlan,
   minutes,
@@ -48,9 +47,10 @@ interface LedgerWidgetProps {
   onAddTodo: (title: string, planId: string | null) => void;
   onToggleTodo: (todoId: string) => void;
   onOpenMainPanel?: () => void;
+  onDrawerOpenChange?: (open: boolean) => void;
 }
 
-type DrawerMode = "none" | "unknown" | "todo" | "block";
+type DrawerMode = "none" | "todo" | "block";
 
 function currentTone(widget: WidgetStateDto, plans: PlanDto[]): Tone {
   if (widget.current_status === "blacklisted") return "private";
@@ -81,6 +81,7 @@ export function LedgerWidget({
   onAddTodo,
   onToggleTodo,
   onOpenMainPanel,
+  onDrawerOpenChange,
 }: LedgerWidgetProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [mask, setMask] = useState(false);
@@ -90,17 +91,21 @@ export function LedgerWidget({
   const [todoText, setTodoText] = useState("");
   const [todoPlanId, setTodoPlanId] = useState<string | null>(null);
 
+  useEffect(() => {
+    onDrawerOpenChange?.(!collapsed && drawer !== "none");
+  }, [collapsed, drawer, onDrawerOpenChange]);
+
   const total = formatDurationZh(summary.total_ms);
   const nowMins = minutes(widget.segment_duration_ms);
   const status = widget.current_status;
   const tone = currentTone(widget, plans);
   const label = currentLabel(widget, plans, mask);
   const openTodos = todos.filter((t) => !t.completed);
-  const unknownBlocks = blocks.filter((b) => blockTone(b, plans) === "unknown");
   const selectedBlock = blocks.find((b) => b.block_key === selectedKey) ?? null;
   const dockClass = variant === "docked" ? " dg-docked" : "";
 
-  // Top 3 breakdown bars directly from Rust DTOs (zero client summing)
+  // Top 3 breakdown bars directly from Rust DTOs (zero client summing).
+  // Day-1 cold start (no plans yet): automatically show top 3 actual activity categories.
   const planBars = plans
     .map((p, idx) => ({
       id: p.id,
@@ -111,23 +116,31 @@ export function LedgerWidget({
     .filter((x) => x.ms > 0)
     .sort((a, b) => b.ms - a.ms);
 
-  const routineEntry = Object.entries(summary.by_category)
+  const routineEntries = Object.entries(summary.by_category)
     .filter(([name, ms]) => ms > 0 && isRoutineCategory(name, plans))
-    .sort((a, b) => b[1] - a[1])[0];
+    .sort((a, b) => b[1] - a[1]);
 
-  const compactBars = [
-    ...planBars.slice(0, 2),
-    ...(routineEntry
+  const compactBars =
+    planBars.length > 0
       ? [
-          {
-            id: `routine-${routineEntry[0]}`,
-            label: mask ? "日常" : routineLabel(routineEntry[0]),
-            ms: routineEntry[1],
-            tone: "routine" as Tone,
-          },
+          ...planBars.slice(0, 2),
+          ...(routineEntries[0]
+            ? [
+                {
+                  id: `routine-${routineEntries[0][0]}`,
+                  label: mask ? "日常" : routineLabel(routineEntries[0][0]),
+                  ms: routineEntries[0][1],
+                  tone: "routine" as Tone,
+                },
+              ]
+            : []),
         ]
-      : []),
-  ];
+      : routineEntries.slice(0, 3).map(([name, ms]) => ({
+          id: `routine-${name}`,
+          label: mask ? "日常" : routineLabel(name),
+          ms,
+          tone: "routine" as Tone,
+        }));
 
   const maxBarMs = Math.max(1, summary.total_ms);
 
@@ -317,25 +330,8 @@ export function LedgerWidget({
         </div>
       </div>
 
-      {/* Bottom Dual Action Bar */}
+      {/* Bottom Dual Action Bar: Quick Todo + Open Main Ledger */}
       <div className="dg-compact-actions">
-        {summary.unidentified_ms > 0 ? (
-          <button
-            type="button"
-            className={`dg-act-btn is-unknown${drawer === "unknown" ? " is-open" : ""}`}
-            aria-expanded={drawer === "unknown"}
-            onClick={() => toggleDrawer("unknown")}
-          >
-            <i className="dg-swatch tone-unknown" />
-            <span>待归类 {minutes(summary.unidentified_ms)}分</span>
-            <ChevronRight size={13} className="dg-act-chev" />
-          </button>
-        ) : (
-          <div className="dg-act-done">
-            <Check size={13} /> 已全部归类
-          </div>
-        )}
-
         <button
           type="button"
           className={`dg-act-btn${drawer === "todo" ? " is-open" : ""}`}
@@ -344,8 +340,19 @@ export function LedgerWidget({
         >
           <Plus size={14} />
           <span>记待办</span>
-          <span className="dg-act-badge tabular-nums">{openTodos.length}</span>
+          {openTodos.length > 0 && (
+            <span className="dg-act-badge tabular-nums">{openTodos.length}</span>
+          )}
         </button>
+
+        {onOpenMainPanel ? (
+          <button type="button" className="dg-act-btn" onClick={onOpenMainPanel}>
+            <span>今日账本</span>
+            <ArrowUpRight size={13} />
+          </button>
+        ) : (
+          <div className="dg-act-done tabular-nums">今日 {total.text}</div>
+        )}
       </div>
 
       {/* On-demand Slide-out Drawers */}
@@ -382,44 +389,6 @@ export function LedgerWidget({
               setDrawer("none");
             }}
           />
-        </div>
-      )}
-
-      {drawer === "unknown" && unknownBlocks.length > 0 && (
-        <div className="dg-drawer dg-drawer-anim">
-          {unknownBlocks.map((ub) => (
-            <div key={ub.block_key} className="dg-unknown-item">
-              <div className="dg-drawer-head">
-                <span>
-                  <strong className="tabular-nums">
-                    {formatLocalTime(ub.start_utc_ms)}–{formatLocalTime(ub.end_utc_ms)}
-                  </strong>
-                  {" · "}
-                  {minutes(ub.duration_ms)} 分
-                </span>
-                <button
-                  type="button"
-                  className="dg-icon-btn dg-icon-btn-sm"
-                  aria-label="关闭"
-                  onClick={() => setDrawer("none")}
-                >
-                  <X size={13} />
-                </button>
-              </div>
-              <p className="dg-evidence">
-                {mask ? "隐私遮罩已开启" : ub.attributions[0]?.evidence ?? "待归类片段"}
-              </p>
-              <CorrectionChips
-                block={ub}
-                plans={plans}
-                mask={mask}
-                onPick={(planId) => {
-                  onCorrectBlock(ub.block_key, planId);
-                  setDrawer("none");
-                }}
-              />
-            </div>
-          ))}
         </div>
       )}
 

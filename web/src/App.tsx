@@ -312,6 +312,7 @@ export function App() {
               <PlansPage
                 plans={snapshot.plans}
                 todos={snapshot.todos}
+                activities={snapshot.activities}
                 ruleCache={snapshot.rule_cache}
                 onAddTodo={handleAddTodo}
                 onToggleTodo={handleToggleTodo}

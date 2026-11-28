@@ -37,23 +37,251 @@ title_keywords = [
 [[rules]]
 id = "dev-editors"
 category = "开发工具"
-processes = ["code.exe", "cursor.exe", "idea64.exe", "rustrover64.exe", "devenv.exe"]
+processes = [
+    "code.exe",
+    "cursor.exe",
+    "antigravity.exe",
+    "windsurf.exe",
+    "trae.exe",
+    "zed.exe",
+    "idea64.exe",
+    "pycharm64.exe",
+    "webstorm64.exe",
+    "goland64.exe",
+    "clion64.exe",
+    "rustrover64.exe",
+    "rider64.exe",
+    "androidstudio64.exe",
+    "devenv.exe",
+    "sublime_text.exe",
+    "notepad++.exe",
+    "hx.exe",
+    "nvim.exe",
+    "fork.exe",
+    "githubdesktop.exe",
+    "postman.exe",
+    "apifox.exe",
+    "datagrip64.exe",
+    "navicat.exe",
+    "dbeaver.exe",
+    "docker desktop.exe",
+]
 title_keywords = []
 
 [[rules]]
 id = "dev-terminals"
 category = "终端与构建"
-processes = ["windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "wezterm-gui.exe"]
+processes = [
+    "windowsterminal.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "wezterm-gui.exe",
+    "alacritty.exe",
+    "mintty.exe",
+    "warp.exe",
+    "tabby.exe",
+    "mobaxterm.exe",
+    "xshell.exe",
+]
+title_keywords = []
+
+[[rules]]
+id = "docs-notes"
+category = "文档与笔记"
+processes = [
+    "obsidian.exe",
+    "notion.exe",
+    "typora.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "wps.exe",
+    "et.exe",
+    "wpp.exe",
+    "onenote.exe",
+    "notepad.exe",
+    "logseq.exe",
+    "yuque.exe",
+    "sumatrapdf.exe",
+    "acrobat.exe",
+    "foxitpdfreader.exe",
+    "xmind.exe",
+]
+title_keywords = []
+
+[[rules]]
+id = "design-creative"
+category = "设计与创作"
+processes = [
+    "figma.exe",
+    "photoshop.exe",
+    "illustrator.exe",
+    "afterfx.exe",
+    "premiere.exe",
+    "blender.exe",
+    "jianyingpro.exe",
+    "capcut.exe",
+    "davinciresolve.exe",
+    "obs64.exe",
+    "pixso.exe",
+    "mastergo.exe",
+]
 title_keywords = []
 
 [[rules]]
 id = "communication"
 category = "沟通协作"
-processes = ["wechat.exe", "weixin.exe", "feishu.exe", "lark.exe", "dingtalk.exe", "slack.exe", "teams.exe"]
+processes = [
+    "wechat.exe",
+    "weixin.exe",
+    "qq.exe",
+    "tim.exe",
+    "feishu.exe",
+    "lark.exe",
+    "dingtalk.exe",
+    "slack.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "discord.exe",
+    "telegram.exe",
+    "outlook.exe",
+    "thunderbird.exe",
+    "foxmail.exe",
+    "zoom.exe",
+    "wemeetapp.exe",
+    "voovmeeting.exe",
+]
 title_keywords = []
 
 [[rules]]
+id = "browser-dev"
+category = "开发查资料"
+processes = [
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "arc.exe",
+    "vivaldi.exe",
+    "opera.exe",
+    "zen.exe",
+]
+title_keywords = [
+    "GitHub",
+    "Stack Overflow",
+    "MDN",
+    "localhost",
+    "127.0.0.1",
+    "Documentation",
+    "crates.io",
+    "npmjs",
+    "Tauri",
+    "React",
+    "Rust",
+]
+
+[[rules]]
+id = "browser-study"
+category = "学习与刷题"
+processes = [
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "arc.exe",
+    "vivaldi.exe",
+    "opera.exe",
+    "zen.exe",
+]
+title_keywords = [
+    "LeetCode",
+    "力扣",
+    "牛客",
+    "Coursera",
+    "慕课",
+    "极客时间",
+    "面试",
+]
+
+[[rules]]
+id = "browser-media"
+category = "影音资讯"
+processes = [
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "arc.exe",
+    "vivaldi.exe",
+    "opera.exe",
+    "zen.exe",
+]
+title_keywords = [
+    "哔哩哔哩",
+    "Bilibili",
+    "YouTube",
+    "抖音",
+    "知乎",
+    "小红书",
+    "微博",
+    "Netflix",
+]
+
+[[rules]]
 id = "browsers-general"
-category = "浏览器（待细分）"
-processes = ["chrome.exe", "msedge.exe", "firefox.exe"]
+category = "网页浏览"
+processes = [
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "arc.exe",
+    "vivaldi.exe",
+    "opera.exe",
+    "360chrome.exe",
+    "qqbrowser.exe",
+    "quark.exe",
+    "floorp.exe",
+    "zen.exe",
+]
+title_keywords = []
+
+[[rules]]
+id = "media-entertainment"
+category = "影音娱乐"
+processes = [
+    "cloudmusic.exe",
+    "qqmusic.exe",
+    "spotify.exe",
+    "potplayermini64.exe",
+    "vlc.exe",
+    "bilibili.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+    "wegame.exe",
+]
+title_keywords = []
+
+[[rules]]
+id = "system-files"
+category = "系统与文件"
+processes = [
+    "explorer.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "applicationframehost.exe",
+    "systemsettings.exe",
+    "taskmgr.exe",
+    "snippingtool.exe",
+    "snipaste.exe",
+    "pixpin.exe",
+    "everything.exe",
+    "7zfm.exe",
+    "bandizip.exe",
+    "clash-verge.exe",
+    "mihomo-party.exe",
+    "v2rayn.exe",
+]
 title_keywords = []

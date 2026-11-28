@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { Ban, CheckSquare, Plus, Square } from "lucide-react";
-import type { PlanDto, RuleCacheEntryDto, TodoDto } from "../types/ledger";
+import { Ban, Check, CheckSquare, ChevronDown, ChevronRight, Plus, Square } from "lucide-react";
+import type { ActivityBreakdownItemDto, PlanDto, RuleCacheEntryDto, TodoDto } from "../types/ledger";
 import { formatDurationMs, sourceLabel } from "../types/ledger";
 
 interface PlansPageProps {
   plans: PlanDto[];
   todos: TodoDto[];
+  activities: ActivityBreakdownItemDto[];
   ruleCache: RuleCacheEntryDto[];
   onAddTodo: (title: string, planId: string | null) => void;
   onToggleTodo: (id: string) => void;
@@ -22,6 +23,7 @@ interface PlansPageProps {
 export function PlansPage({
   plans,
   todos,
+  activities,
   ruleCache,
   onAddTodo,
   onToggleTodo,
@@ -31,17 +33,29 @@ export function PlansPage({
   const [todoTitle, setTodoTitle] = useState("");
   const [todoPlan, setTodoPlan] = useState("");
   const [showPlanForm, setShowPlanForm] = useState(false);
+  const [showAdvancedHints, setShowAdvancedHints] = useState(false);
   const [planName, setPlanName] = useState("");
   const [planDesc, setPlanDesc] = useState("");
+  const [pickedActivityIds, setPickedActivityIds] = useState<string[]>([]);
   const [planRepos, setPlanRepos] = useState("");
   const [planDomains, setPlanDomains] = useState("");
   const [planKeywords, setPlanKeywords] = useState("");
 
   const splitCsv = (raw: string) =>
     raw
-      .split(",")
+      .split(/[,，]/)
       .map((s) => s.trim())
       .filter(Boolean);
+
+  const recentCandidates = activities
+    .filter((a) => a.duration_ms > 0 && a.app.trim().length > 0)
+    .slice(0, 8);
+
+  const togglePickedActivity = (id: string) => {
+    setPickedActivityIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
 
   const handleTodoSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,18 +67,40 @@ export function PlansPage({
   const handlePlanSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!planName.trim()) return;
+
+    const picked = recentCandidates.filter((a) => pickedActivityIds.includes(a.id));
+    const derivedRepos = new Set<string>(splitCsv(planRepos));
+    const derivedDomains = new Set<string>(splitCsv(planDomains));
+    const derivedKeywords = new Set<string>(splitCsv(planKeywords));
+
+    for (const act of picked) {
+      const detail = act.detail.trim();
+      if (detail && /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(detail)) {
+        derivedDomains.add(detail);
+      } else if (detail && detail.length >= 2 && detail.length <= 36) {
+        derivedKeywords.add(detail);
+        if (/^[A-Za-z0-9._-]+$/.test(detail)) {
+          derivedRepos.add(detail);
+        }
+      } else if (act.app.trim()) {
+        derivedKeywords.add(act.app.trim());
+      }
+    }
+
     onAddPlan({
       name: planName,
       description: planDesc,
-      repos: splitCsv(planRepos),
-      domains: splitCsv(planDomains),
-      keywords: splitCsv(planKeywords),
+      repos: Array.from(derivedRepos),
+      domains: Array.from(derivedDomains),
+      keywords: Array.from(derivedKeywords),
     });
     setPlanName("");
     setPlanDesc("");
+    setPickedActivityIds([]);
     setPlanRepos("");
     setPlanDomains("");
     setPlanKeywords("");
+    setShowAdvancedHints(false);
     setShowPlanForm(false);
   };
 
@@ -143,7 +179,7 @@ export function PlansPage({
             <input
               type="text"
               className="input-md"
-              placeholder="计划名称（必填，如：个人产品）"
+              placeholder="计划名称（必填，例如：个人产品 / 准备面试）"
               value={planName}
               onChange={(e) => setPlanName(e.target.value)}
               required
@@ -151,31 +187,81 @@ export function PlansPage({
             <input
               type="text"
               className="input-md"
-              placeholder="简短描述（帮助 BM25 与模型理解）"
+              placeholder="一句话说明在做什么（选填）"
               value={planDesc}
               onChange={(e) => setPlanDesc(e.target.value)}
             />
-            <input
-              type="text"
-              className="input-md"
-              placeholder="关联仓库/工作区（逗号分隔，如：Timanage）"
-              value={planRepos}
-              onChange={(e) => setPlanRepos(e.target.value)}
-            />
-            <input
-              type="text"
-              className="input-md"
-              placeholder="关联域名（逗号分隔，如：leetcode.cn）"
-              value={planDomains}
-              onChange={(e) => setPlanDomains(e.target.value)}
-            />
-            <input
-              type="text"
-              className="input-md"
-              placeholder="关键词（逗号分隔）"
-              value={planKeywords}
-              onChange={(e) => setPlanKeywords(e.target.value)}
-            />
+
+            {recentCandidates.length > 0 && (
+              <div className="plan-pick-section">
+                <div className="plan-pick-head">
+                  <span>从今天用过的应用里点选绑定（选填）</span>
+                  {pickedActivityIds.length > 0 && (
+                    <span className="muted-text tabular-nums">已选 {pickedActivityIds.length} 项</span>
+                  )}
+                </div>
+                <div className="plan-pick-chips">
+                  {recentCandidates.map((act) => {
+                    const active = pickedActivityIds.includes(act.id);
+                    const label = act.detail ? `${act.app} · ${act.detail}` : act.app;
+                    return (
+                      <button
+                        key={act.id}
+                        type="button"
+                        className={`plan-pick-chip${active ? " is-picked" : ""}`}
+                        onClick={() => togglePickedActivity(act.id)}
+                      >
+                        {active && <Check size={12} />}
+                        <span className="plan-pick-label">{label}</span>
+                        <span className="plan-pick-dur tabular-nums">
+                          {formatDurationMs(act.duration_ms)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="plan-adv-toggle"
+              aria-expanded={showAdvancedHints}
+              onClick={() => setShowAdvancedHints((v) => !v)}
+            >
+              {showAdvancedHints ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <span>手动补充项目名 / 域名 / 关键词（选填）</span>
+            </button>
+
+            {showAdvancedHints && (
+              <div className="plan-adv-box">
+                <p className="muted-text" style={{ margin: 0, fontSize: 12 }}>
+                  不填也能用——你在账本里随手点一次归类，系统会自动记住对应应用或网站。
+                </p>
+                <input
+                  type="text"
+                  className="input-md"
+                  placeholder="项目文件夹 / 仓库名（逗号分隔，如：DriftGuard）"
+                  value={planRepos}
+                  onChange={(e) => setPlanRepos(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="input-md"
+                  placeholder="常用网站域名（逗号分隔，如：leetcode.cn）"
+                  value={planDomains}
+                  onChange={(e) => setPlanDomains(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="input-md"
+                  placeholder="窗口标题关键词（逗号分隔，如：简历, 架构）"
+                  value={planKeywords}
+                  onChange={(e) => setPlanKeywords(e.target.value)}
+                />
+              </div>
+            )}
+
             <div className="form-actions">
               <button type="submit" className="btn-primary">
                 保存计划
@@ -183,7 +269,11 @@ export function PlansPage({
               <button
                 type="button"
                 className="btn-ghost"
-                onClick={() => setShowPlanForm(false)}
+                onClick={() => {
+                  setShowPlanForm(false);
+                  setShowAdvancedHints(false);
+                  setPickedActivityIds([]);
+                }}
               >
                 取消
               </button>
