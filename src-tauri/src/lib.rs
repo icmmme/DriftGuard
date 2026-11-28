@@ -767,17 +767,38 @@ fn position_widget_for_mode(win: &WebviewWindow, mode: &str, width: f64, height:
 fn toggle_widget_visibility(app: &AppHandle) {
     let state = app.state::<DesktopState>();
     if let Some(win) = app.get_webview_window("widget") {
-        let visible = win.is_visible().unwrap_or(false);
+        let visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
         if visible {
             state.user_wants_visible.store(false, Ordering::SeqCst);
             let _ = win.hide();
         } else {
             state.user_wants_visible.store(true, Ordering::SeqCst);
             state.hidden_by_fullscreen.store(false, Ordering::SeqCst);
+            let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
         }
     }
+}
+
+fn is_valid_widget_pos(win: &WebviewWindow, x: i32, y: i32) -> bool {
+    // Windows reports (-32000, -32000) when a window is minimized; ignore off-screen positions.
+    if x <= -10_000 || y <= -10_000 {
+        return false;
+    }
+    let Ok(monitors) = win.available_monitors() else {
+        return true;
+    };
+    if monitors.is_empty() {
+        return true;
+    }
+    monitors.iter().any(|m| {
+        let mp = m.position();
+        let ms = m.size();
+        let right = mp.x + i32::try_from(ms.width).unwrap_or(1920);
+        let bottom = mp.y + i32::try_from(ms.height).unwrap_or(1080);
+        x >= mp.x - 120 && x <= right - 40 && y >= mp.y - 40 && y <= bottom - 40
+    })
 }
 
 fn ensure_main_panel(app: &AppHandle) -> Result<(), String> {
@@ -1113,7 +1134,9 @@ pub fn run() {
 
             // Restore user's last dragged position (or default to bottom-right on first launch)
             if let Some(win) = app.get_webview_window("widget") {
-                if let Some(saved) = load_widget_pos(&pos_path) {
+                if let Some(saved) =
+                    load_widget_pos(&pos_path).filter(|p| is_valid_widget_pos(&win, p.x, p.y))
+                {
                     let _ = win.set_size(LogicalSize::new(354.0, 266.0));
                     let _ = win.set_position(PhysicalPosition::new(saved.x, saved.y));
                     let _ = win.show();
@@ -1124,16 +1147,26 @@ pub fn run() {
                 // Persist any user drag immediately when in free-floating mode
                 let move_handle = handle.clone();
                 win.on_window_event(move |event| {
-                    if let tauri::WindowEvent::Moved(pos) = event {
-                        let st = move_handle.state::<DesktopState>();
-                        let is_free = st
-                            .dock_mode
-                            .lock()
-                            .map(|g| g.as_str() == "free")
-                            .unwrap_or(true);
-                        if is_free {
-                            save_widget_pos(&st.pos_path, SavedWidgetPos { x: pos.x, y: pos.y });
-                        }
+                    let tauri::WindowEvent::Moved(pos) = event else {
+                        return;
+                    };
+                    let st = move_handle.state::<DesktopState>();
+                    let is_free = st
+                        .dock_mode
+                        .lock()
+                        .map(|g| g.as_str() == "free")
+                        .unwrap_or(true);
+                    if !is_free {
+                        return;
+                    }
+                    let Some(w) = move_handle.get_webview_window("widget") else {
+                        return;
+                    };
+                    if w.is_visible().unwrap_or(false)
+                        && !w.is_minimized().unwrap_or(false)
+                        && is_valid_widget_pos(&w, pos.x, pos.y)
+                    {
+                        save_widget_pos(&st.pos_path, SavedWidgetPos { x: pos.x, y: pos.y });
                     }
                 });
             }
@@ -1171,24 +1204,23 @@ pub fn run() {
                             }
                         });
                     }
-                    "dock_free" => {
-                        if let Some(w) = app_handle.get_webview_window("widget") {
-                            position_widget_for_mode(&w, "free", 354.0, 266.0);
+                    "dock_free" | "dock_edge" | "dock_top" | "dock_hotkey" => {
+                        let mode = match event.id.as_ref() {
+                            "dock_edge" => "edge_dock",
+                            "dock_top" => "top_island",
+                            "dock_hotkey" => "hotkey_only",
+                            _ => "free",
+                        };
+                        let st = app_handle.state::<DesktopState>();
+                        if let Ok(mut g) = st.dock_mode.lock() {
+                            *g = mode.to_string();
                         }
-                    }
-                    "dock_edge" => {
+                        st.user_wants_visible
+                            .store(mode != "hotkey_only", Ordering::SeqCst);
+                        st.hidden_by_fullscreen.store(false, Ordering::SeqCst);
                         if let Some(w) = app_handle.get_webview_window("widget") {
-                            position_widget_for_mode(&w, "edge_dock", 354.0, 266.0);
-                        }
-                    }
-                    "dock_top" => {
-                        if let Some(w) = app_handle.get_webview_window("widget") {
-                            position_widget_for_mode(&w, "top_island", 354.0, 266.0);
-                        }
-                    }
-                    "dock_hotkey" => {
-                        if let Some(w) = app_handle.get_webview_window("widget") {
-                            position_widget_for_mode(&w, "hotkey_only", 354.0, 266.0);
+                            let _ = w.unminimize();
+                            position_widget_for_mode(&w, mode, 354.0, 266.0);
                         }
                     }
                     "quit" => app_handle.exit(0),
