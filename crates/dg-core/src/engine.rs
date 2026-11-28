@@ -342,6 +342,108 @@ impl CoreEngine {
             is_idle: false,
         });
     }
+
+    fn reset_for_reboot(&mut self) {
+        self.active_segment = None;
+        self.last_mono = None;
+        self.last_heartbeat = None;
+        self.is_locked = false;
+        self.last_foreground = None;
+    }
+}
+
+/// Deterministically replay a chronological stream of stored `RawEvent`s into `Segment`s.
+///
+/// Preserves `is_blacklisted` flags from persisted events even when sensitive titles were stripped,
+/// recovers unclosed segments at the last known heartbeat across crashes/reboots, and guarantees
+/// non-overlapping segments.
+#[must_use]
+pub fn replay_raw_events(events: &[RawEvent], rules: RulesConfig) -> Vec<Segment> {
+    let mut engine = CoreEngine::new(rules);
+    let mut segments = Vec::new();
+    let mut prev_mono: Option<MonoMs> = None;
+
+    for ev in events {
+        if let Some(pm) = prev_mono {
+            if ev.mono_ms < pm {
+                // Monotonic clock reset indicates process/OS reboot.
+                if let Some(recovered) = engine.recover_unclosed_at_last_heartbeat() {
+                    segments.push(recovered);
+                }
+                engine.reset_for_reboot();
+            }
+        }
+        prev_mono = Some(ev.mono_ms);
+
+        let effects = match ev.kind {
+            RawEventKind::ForegroundChanged => {
+                if ev.is_blacklisted {
+                    let mono_ms = engine.clamp_mono(ev.mono_ms);
+                    engine.last_heartbeat = Some((ev.utc_ms, mono_ms));
+                    engine.last_foreground = Some((ev.process_name.clone(), None, true));
+                    let mut out = Vec::new();
+                    if !engine.is_locked && engine.idle_sm.level() != IdleLevel::PossibleIdle {
+                        let already_same = engine.active_segment.as_ref().is_some_and(|s| {
+                            !s.is_idle && s.is_blacklisted && s.process_name == ev.process_name
+                        });
+                        if !already_same {
+                            if let Some(closed) = engine.close_active(ev.utc_ms, mono_ms) {
+                                out.push(SideEffect::PersistSegment(closed));
+                            }
+                            engine.open_foreground_segment(
+                                ev.utc_ms,
+                                mono_ms,
+                                ev.process_name.clone(),
+                                None,
+                                true,
+                            );
+                        }
+                    }
+                    out
+                } else {
+                    engine.handle_signal(SystemSignal::ForegroundChanged {
+                        utc_ms: ev.utc_ms,
+                        mono_ms: ev.mono_ms,
+                        process_name: ev.process_name.clone(),
+                        title: ev
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| Redacted::new(String::new())),
+                        metadata_json: ev.metadata_json.clone(),
+                    })
+                }
+            }
+            RawEventKind::Heartbeat => engine.handle_signal(SystemSignal::Heartbeat {
+                utc_ms: ev.utc_ms,
+                mono_ms: ev.mono_ms,
+            }),
+            RawEventKind::SessionLocked => engine.handle_signal(SystemSignal::SessionLocked {
+                utc_ms: ev.utc_ms,
+                mono_ms: ev.mono_ms,
+            }),
+            RawEventKind::SessionUnlocked => engine.handle_signal(SystemSignal::SessionUnlocked {
+                utc_ms: ev.utc_ms,
+                mono_ms: ev.mono_ms,
+            }),
+            RawEventKind::Shutdown => engine.handle_signal(SystemSignal::Shutdown {
+                utc_ms: ev.utc_ms,
+                mono_ms: ev.mono_ms,
+            }),
+            RawEventKind::InputTick | RawEventKind::IdleContextResult => Vec::new(),
+        };
+
+        for eff in effects {
+            if let SideEffect::PersistSegment(seg) = eff {
+                segments.push(seg);
+            }
+        }
+    }
+
+    if let Some(recovered) = engine.recover_unclosed_at_last_heartbeat() {
+        segments.push(recovered);
+    }
+
+    segments
 }
 
 /// Deterministic daily summary aggregator with midnight boundary splitting.

@@ -38,6 +38,20 @@ impl RawEventKind {
             Self::Shutdown => "shutdown",
         }
     }
+
+    #[must_use]
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "foreground_changed" => Some(Self::ForegroundChanged),
+            "heartbeat" => Some(Self::Heartbeat),
+            "input_tick" => Some(Self::InputTick),
+            "idle_context_result" => Some(Self::IdleContextResult),
+            "session_locked" => Some(Self::SessionLocked),
+            "session_unlocked" => Some(Self::SessionUnlocked),
+            "shutdown" => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +150,33 @@ pub enum AttributionSource {
     TextLlm,
     VisionLlm,
     UserCorrection,
+}
+
+impl AttributionSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Cache => "cache",
+            Self::LexicalMatch => "lexical_match",
+            Self::TextLlm => "text_llm",
+            Self::VisionLlm => "vision_llm",
+            Self::UserCorrection => "user_correction",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "rule" => Some(Self::Rule),
+            "cache" => Some(Self::Cache),
+            "lexical_match" => Some(Self::LexicalMatch),
+            "text_llm" => Some(Self::TextLlm),
+            "vision_llm" => Some(Self::VisionLlm),
+            "user_correction" => Some(Self::UserCorrection),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

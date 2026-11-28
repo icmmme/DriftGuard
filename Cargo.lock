@@ -229,6 +229,7 @@ dependencies = [
 name = "dg-storage"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dg-core",
  "rusqlite",
  "serde",

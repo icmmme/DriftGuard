@@ -1,8 +1,11 @@
-//! SQLite persistence layer for DriftGuard (Stage 0 plain SQLite with WAL).
+//! SQLite persistence layer for DriftGuard (Stage 0/1A plain SQLite with WAL).
 
 #![forbid(unsafe_code)]
 
-use dg_core::{MonoMs, RawEvent, RawEventKind, Redacted, Segment, UtcMs};
+use dg_core::{
+    AttributionSource, MonoMs, Plan, RawEvent, RawEventKind, Redacted, RuleCache, RuleCacheEntry,
+    RuleCacheStatus, Segment, UserCorrection, UtcMs,
+};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::fs::{self, File};
@@ -11,7 +14,16 @@ use std::path::Path;
 use thiserror::Error;
 use tracing::debug;
 
-const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_init",
+        include_str!("../../../migrations/0001_init.sql"),
+    ),
+    (
+        "0002_stage1_ledger",
+        include_str!("../../../migrations/0002_stage1_ledger.sql"),
+    ),
+];
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -21,6 +33,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("json serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("corrupted database value: {0}")]
+    InvalidData(String),
 }
 
 pub struct Storage {
@@ -63,19 +77,21 @@ impl Storage {
             );",
         )?;
 
-        let applied: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
-            params!["0001_init"],
-            |row| row.get(0),
-        )?;
-
-        if applied == 0 {
-            self.conn.execute_batch(MIGRATION_0001)?;
-            self.conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, strftime('%s','now') * 1000)",
-                params!["0001_init"],
+        for &(version, sql) in MIGRATIONS {
+            let applied: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
+                params![version],
+                |row| row.get(0),
             )?;
-            debug!("applied migration 0001_init");
+
+            if applied == 0 {
+                self.conn.execute_batch(sql)?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, strftime('%s','now') * 1000)",
+                    params![version],
+                )?;
+                debug!(version, "applied migration");
+            }
         }
         Ok(())
     }
@@ -97,6 +113,58 @@ impl Storage {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn query_raw_events_between(
+        &self,
+        range_start: UtcMs,
+        range_end: UtcMs,
+    ) -> Result<Vec<RawEvent>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT utc_ms, mono_ms, kind, process_name, title, metadata_json, is_blacklisted
+             FROM raw_event
+             WHERE utc_ms >= ?1 AND utc_ms < ?2
+             ORDER BY id ASC",
+        )?;
+
+        let rows = stmt.query_map(params![range_start.as_i64(), range_end.as_i64()], |row| {
+            let utc_ms = UtcMs::new(row.get(0)?);
+            let mono_raw: i64 = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let process_name: Option<String> = row.get(3)?;
+            let title_raw: Option<String> = row.get(4)?;
+            let meta_raw: Option<String> = row.get(5)?;
+            let is_blacklisted: i32 = row.get(6)?;
+
+            Ok((
+                utc_ms,
+                mono_raw,
+                kind_str,
+                process_name,
+                title_raw,
+                meta_raw,
+                is_blacklisted,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let (utc_ms, mono_raw, kind_str, process_name, title_raw, meta_raw, is_blacklisted) =
+                item?;
+            let kind = RawEventKind::from_db_str(&kind_str).ok_or_else(|| {
+                StorageError::InvalidData(format!("unknown raw_event kind '{kind_str}'"))
+            })?;
+            out.push(RawEvent {
+                utc_ms,
+                mono_ms: MonoMs::new(u64::try_from(mono_raw).unwrap_or(0)),
+                kind,
+                process_name,
+                title: title_raw.map(Redacted::new),
+                metadata_json: meta_raw.map(Redacted::new),
+                is_blacklisted: is_blacklisted != 0,
+            });
+        }
+        Ok(out)
     }
 
     pub fn insert_segment(&self, seg: &Segment) -> Result<i64, StorageError> {
@@ -165,6 +233,172 @@ impl Storage {
         let mut out = Vec::new();
         for item in rows {
             out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_plan(&self, plan: &Plan) -> Result<(), StorageError> {
+        let keywords_json = serde_json::to_string(&plan.keywords)?;
+        let repos_json = serde_json::to_string(&plan.repos)?;
+        let domains_json = serde_json::to_string(&plan.domains)?;
+        self.conn.execute(
+            "INSERT INTO plan (id, name, description, keywords_json, repos_json, domains_json, archived)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                keywords_json = excluded.keywords_json,
+                repos_json = excluded.repos_json,
+                domains_json = excluded.domains_json,
+                archived = excluded.archived",
+            params![
+                plan.id,
+                plan.name,
+                plan.description,
+                keywords_json,
+                repos_json,
+                domains_json,
+                i32::from(plan.archived),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_plans(&self, include_archived: bool) -> Result<Vec<Plan>, StorageError> {
+        let sql = if include_archived {
+            "SELECT id, name, description, keywords_json, repos_json, domains_json, archived FROM plan ORDER BY name ASC"
+        } else {
+            "SELECT id, name, description, keywords_json, repos_json, domains_json, archived FROM plan WHERE archived = 0 ORDER BY name ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let description: String = row.get(2)?;
+            let keywords_json: String = row.get(3)?;
+            let repos_json: String = row.get(4)?;
+            let domains_json: String = row.get(5)?;
+            let archived: i32 = row.get(6)?;
+            Ok((
+                id,
+                name,
+                description,
+                keywords_json,
+                repos_json,
+                domains_json,
+                archived,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, description, keywords_json, repos_json, domains_json, archived) = row?;
+            out.push(Plan {
+                id,
+                name,
+                description,
+                keywords: serde_json::from_str(&keywords_json)?,
+                repos: serde_json::from_str(&repos_json)?,
+                domains: serde_json::from_str(&domains_json)?,
+                archived: archived != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_rule_cache(&self, entry: &RuleCacheEntry) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO rule_cache (feature_key, plan_id, source, hit_count, status, updated_utc_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(feature_key) DO UPDATE SET
+                plan_id = excluded.plan_id,
+                source = excluded.source,
+                hit_count = excluded.hit_count,
+                status = excluded.status,
+                updated_utc_ms = excluded.updated_utc_ms",
+            params![
+                entry.feature_key,
+                entry.plan_id,
+                entry.source.as_str(),
+                i64::from(entry.hit_count),
+                entry.status.as_str(),
+                entry.updated_utc_ms.as_i64(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_rule_cache(&self) -> Result<RuleCache, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT feature_key, plan_id, source, hit_count, status, updated_utc_ms FROM rule_cache",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let feature_key: String = row.get(0)?;
+            let plan_id: String = row.get(1)?;
+            let source_str: String = row.get(2)?;
+            let hit_count: i64 = row.get(3)?;
+            let status_str: String = row.get(4)?;
+            let updated_utc_ms: i64 = row.get(5)?;
+            Ok((
+                feature_key,
+                plan_id,
+                source_str,
+                hit_count,
+                status_str,
+                updated_utc_ms,
+            ))
+        })?;
+
+        let mut entries = Vec::new();
+        for row in rows {
+            let (feature_key, plan_id, source_str, hit_count, status_str, updated_utc_ms) = row?;
+            let source = AttributionSource::from_db_str(&source_str).ok_or_else(|| {
+                StorageError::InvalidData(format!("unknown attribution source '{source_str}'"))
+            })?;
+            let status = RuleCacheStatus::from_db_str(&status_str).ok_or_else(|| {
+                StorageError::InvalidData(format!("unknown rule_cache status '{status_str}'"))
+            })?;
+            entries.push(RuleCacheEntry {
+                feature_key,
+                plan_id,
+                source,
+                hit_count: u32::try_from(hit_count).unwrap_or(0),
+                status,
+                updated_utc_ms: UtcMs::new(updated_utc_ms),
+            });
+        }
+        Ok(RuleCache::from_entries(entries))
+    }
+
+    pub fn insert_user_correction(&self, corr: &UserCorrection) -> Result<i64, StorageError> {
+        self.conn.execute(
+            "INSERT INTO user_correction (block_key, plan_id, created_utc_ms, note)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                corr.block_key,
+                corr.plan_id.as_deref(),
+                corr.created_utc_ms.as_i64(),
+                corr.note.as_deref(),
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_user_corrections(&self) -> Result<Vec<UserCorrection>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT block_key, plan_id, created_utc_ms, note FROM user_correction ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(UserCorrection {
+                block_key: row.get(0)?,
+                plan_id: row.get(1)?,
+                created_utc_ms: UtcMs::new(row.get(2)?),
+                note: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -245,6 +479,10 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dg_core::{
+        apply_user_corrections, build_blocks_and_attributions, replay_raw_events, summarize_day,
+        verify_ledger_invariants, BlockConfig, RulesConfig,
+    };
 
     #[test]
     fn migration_insert_query_and_redacted_export() {
@@ -288,5 +526,152 @@ mod tests {
         let _ = fs::remove_file(&temp_out);
         assert!(!exported.contains("secret_file.rs"));
         assert!(exported.contains("code.exe"));
+    }
+
+    #[test]
+    fn stage1_plan_rule_cache_correction_and_end_to_end_replay() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_plan(&Plan {
+                id: "prod".to_string(),
+                name: "个人产品".to_string(),
+                description: "DriftGuard desktop ledger".to_string(),
+                keywords: vec!["driftguard".to_string()],
+                repos: vec!["Timanage".to_string()],
+                domains: vec![],
+                archived: false,
+            })
+            .unwrap();
+        storage
+            .upsert_plan(&Plan {
+                id: "interview".to_string(),
+                name: "面试准备".to_string(),
+                description: "算法刷题".to_string(),
+                keywords: vec!["leetcode".to_string()],
+                repos: vec![],
+                domains: vec!["leetcode.cn".to_string()],
+                archived: false,
+            })
+            .unwrap();
+
+        let mut cache = RuleCache::new();
+        let entry = cache
+            .record_observation(
+                "domain_path:docs.rs/rusqlite",
+                "prod",
+                0.95,
+                dg_core::AttributionSource::UserCorrection,
+                UtcMs(500),
+            )
+            .unwrap()
+            .clone();
+        storage.upsert_rule_cache(&entry).unwrap();
+
+        // Day bounds: 2026-11-28 UTC+8
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        let offset = 8 * 3600;
+        let (day_start, _) = UtcMs::local_day_bounds(date, offset).unwrap();
+        let t0 = day_start.as_i64() + 3_600_000;
+
+        let raw_stream = vec![
+            RawEvent {
+                utc_ms: UtcMs(t0),
+                mono_ms: MonoMs(10_000),
+                kind: RawEventKind::ForegroundChanged,
+                process_name: Some("code.exe".to_string()),
+                title: Some(Redacted::new(
+                    "block.rs - Timanage - Visual Studio Code".to_string(),
+                )),
+                metadata_json: None,
+                is_blacklisted: false,
+            },
+            RawEvent {
+                utc_ms: UtcMs(t0 + 600_000),
+                mono_ms: MonoMs(610_000),
+                kind: RawEventKind::ForegroundChanged,
+                process_name: Some("keepassxc.exe".to_string()),
+                title: None,
+                metadata_json: None,
+                is_blacklisted: true,
+            },
+            RawEvent {
+                utc_ms: UtcMs(t0 + 720_000),
+                mono_ms: MonoMs(730_000),
+                kind: RawEventKind::SessionLocked,
+                process_name: None,
+                title: None,
+                metadata_json: None,
+                is_blacklisted: false,
+            },
+            RawEvent {
+                utc_ms: UtcMs(t0 + 1_320_000),
+                mono_ms: MonoMs(1_330_000),
+                kind: RawEventKind::SessionUnlocked,
+                process_name: None,
+                title: None,
+                metadata_json: None,
+                is_blacklisted: false,
+            },
+            RawEvent {
+                utc_ms: UtcMs(t0 + 1_320_000),
+                mono_ms: MonoMs(1_330_000),
+                kind: RawEventKind::ForegroundChanged,
+                process_name: Some("chrome.exe".to_string()),
+                title: Some(Redacted::new("LeetCode 刷题 - Google Chrome".to_string())),
+                metadata_json: Some(Redacted::new(
+                    r#"{"url":"https://leetcode.cn/problems/two-sum/"}"#.to_string(),
+                )),
+                is_blacklisted: false,
+            },
+            RawEvent {
+                utc_ms: UtcMs(t0 + 1_920_000),
+                mono_ms: MonoMs(1_930_000),
+                kind: RawEventKind::Shutdown,
+                process_name: None,
+                title: None,
+                metadata_json: None,
+                is_blacklisted: false,
+            },
+        ];
+
+        for ev in &raw_stream {
+            storage.append_raw_event(ev).unwrap();
+        }
+
+        let loaded_events = storage
+            .query_raw_events_between(UtcMs::new(t0 - 1), UtcMs::new(t0 + 5_000_000))
+            .unwrap();
+        let plans = storage.list_plans(false).unwrap();
+        let loaded_cache = storage.load_rule_cache().unwrap();
+        let rules =
+            RulesConfig::from_toml_str(include_str!("../../../configs/rules.toml")).unwrap();
+
+        let segs = replay_raw_events(&loaded_events, rules.clone());
+        let blocks = build_blocks_and_attributions(
+            &segs,
+            &plans,
+            &[],
+            &loaded_cache,
+            &rules,
+            &BlockConfig::default(),
+        );
+        assert_eq!(blocks.len(), 3);
+        assert!(verify_ledger_invariants(&segs, &blocks).is_ok());
+
+        let corr = UserCorrection {
+            block_key: blocks[2].block_key.clone(),
+            plan_id: Some("prod".to_string()),
+            created_utc_ms: UtcMs(t0 + 2_000_000),
+            note: Some("researched algorithm for product".to_string()),
+        };
+        storage.insert_user_correction(&corr).unwrap();
+        let corrs = storage.list_user_corrections().unwrap();
+        let final_blocks = apply_user_corrections(&blocks, &corrs);
+        assert_eq!(final_blocks[2].attributions[0].plan_id, "prod");
+        assert!(verify_ledger_invariants(&segs, &final_blocks).is_ok());
+
+        let summary = summarize_day(&segs, date, offset).unwrap();
+        assert_eq!(summary.total_ms, 1_320_000);
+        assert_eq!(summary.blacklisted_ms, 120_000);
     }
 }
