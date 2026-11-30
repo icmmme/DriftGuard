@@ -131,7 +131,7 @@ export function App() {
     void bridge.addPlan(input).then(setSnapshot);
   };
 
-  const handleCorrectBlock = (blockKey: string, planId: string) => {
+  const handleCorrectBlock = (blockKey: string | string[], planId: string) => {
     void bridge.submitCorrection(blockKey, planId).then(setSnapshot);
   };
 

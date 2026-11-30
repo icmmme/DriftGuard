@@ -78,6 +78,35 @@ pub struct Storage {
 }
 
 impl Storage {
+    pub fn read_transaction(&self) -> Result<rusqlite::Transaction<'_>, StorageError> {
+        Ok(self.conn.unchecked_transaction()?)
+    }
+
+    /// Stored segments are immutable; inserts and retention deletes change this pair.
+    pub fn history_revision(&self, before: UtcMs) -> Result<(i64, i64), StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*), coalesce(max(id),0) FROM segment WHERE start_utc_ms < ?1",
+            [before.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    pub fn correct_blocks(
+        &mut self,
+        keys: &[String],
+        plan: &str,
+        at: UtcMs,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        for key in keys {
+            tx.execute(
+                "INSERT INTO user_correction (block_key,plan_id,created_utc_ms) VALUES (?1,?2,?3)",
+                params![key, plan, at.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     /// Open (or create) the SQLite database at `path`, configure WAL mode, and run migrations.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent() {

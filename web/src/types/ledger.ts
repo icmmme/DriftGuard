@@ -101,6 +101,7 @@ export interface ActivityBreakdownItemDto {
   plan_id: string;
   plan_name: string;
   block_key: string;
+  block_keys?: string[];
   is_unidentified?: boolean;
 }
 

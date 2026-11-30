@@ -51,6 +51,30 @@ impl CoreEngine {
         &self.rules
     }
 
+    /// A newly protected foreground may already be buffered when settings change.
+    pub fn update_blacklist(&mut self, blacklist: crate::rules::BlacklistSettings) {
+        self.rules.blacklist = blacklist;
+        if let Some((process, title, protected)) = &mut self.last_foreground {
+            if *protected
+                || self.rules.is_blacklisted(
+                    process.as_deref(),
+                    title.as_ref().map_or("", |t| t.expose().as_str()),
+                )
+            {
+                *process = None;
+                *title = None;
+                *protected = true;
+                if let Some(active) = self.active_segment.as_mut().filter(|s| !s.is_idle) {
+                    active.process_name = None;
+                    active.title = None;
+                    active.rule_id = None;
+                    active.is_blacklisted = true;
+                    active.category = CATEGORY_BLACKLISTED.into();
+                }
+            }
+        }
+    }
+
     fn clamp_mono(&mut self, mono_ms: MonoMs) -> MonoMs {
         let clamped = match self.last_mono {
             Some(prev) if mono_ms < prev => prev,
@@ -106,6 +130,7 @@ impl CoreEngine {
                     .rules
                     .is_blacklisted(process_name.as_deref(), title.expose());
 
+                let process_name = if is_blacklisted { None } else { process_name };
                 let (sanitized_title, sanitized_meta) = if is_blacklisted {
                     (None, None)
                 } else {

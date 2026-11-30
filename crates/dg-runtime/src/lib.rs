@@ -40,6 +40,7 @@ pub struct Runtime {
     storage: Storage,
     idle_probe: Arc<dyn IdleProbe>,
     signal_tx: Option<mpsc::Sender<SystemSignal>>,
+    blacklist: Option<tokio::sync::watch::Receiver<dg_core::rules::BlacklistSettings>>,
 }
 
 impl Runtime {
@@ -50,6 +51,7 @@ impl Runtime {
             storage,
             idle_probe: Arc::new(NoopIdleProbe),
             signal_tx: None,
+            blacklist: None,
         }
     }
 
@@ -65,7 +67,16 @@ impl Runtime {
             storage,
             idle_probe,
             signal_tx: Some(signal_tx),
+            blacklist: None,
         }
+    }
+
+    pub fn with_blacklist_updates(
+        mut self,
+        receiver: tokio::sync::watch::Receiver<dg_core::rules::BlacklistSettings>,
+    ) -> Self {
+        self.blacklist = Some(receiver);
+        self
     }
 
     /// Run the single-owner event loop until a `Shutdown` signal arrives or the channel closes.
@@ -77,6 +88,11 @@ impl Runtime {
         let mut saw_shutdown = false;
 
         while let Some(signal) = signal_rx.recv().await {
+            if let Some(rx) = &mut self.blacklist {
+                if rx.has_changed().unwrap_or(false) {
+                    self.engine.update_blacklist(rx.borrow_and_update().clone());
+                }
+            }
             let is_shutdown = matches!(signal, SystemSignal::Shutdown { .. });
             let effects = self.engine.handle_signal(signal);
             self.execute_effects(effects)?;

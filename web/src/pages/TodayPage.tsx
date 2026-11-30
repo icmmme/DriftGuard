@@ -15,7 +15,7 @@ interface TodayPageProps {
   activities: ActivityBreakdownItemDto[];
   heatmap: HeatmapDayDto[];
   outboundLogs: OutboundLogDto[];
-  onCorrectBlock: (blockKey: string, planId: string) => void;
+  onCorrectBlock: (blockKey: string | string[], planId: string) => void;
   onOpenOutbound: () => void;
 }
 

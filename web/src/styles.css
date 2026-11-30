@@ -2894,3 +2894,7 @@ button.dg-row.is-unknown:hover {
     grid-template-columns: 1fr;
   }
 }
+
+.dg-receipt-scroll { max-height: 18rem; overflow-y: auto; overscroll-behavior: contain; }
+.heatmap-plan-filter { min-width: 0; max-width: 12rem; }
+.today-block-list { max-height: 32rem; overflow-y: auto; overscroll-behavior: contain; }

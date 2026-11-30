@@ -612,9 +612,10 @@ export const bridge = {
     return cloneState();
   },
 
-  async submitCorrection(blockKey: string, planId: string): Promise<AppSnapshot> {
+  async submitCorrection(blockKey: string | string[], planId: string): Promise<AppSnapshot> {
+    const keys = new Set(Array.isArray(blockKey) ? blockKey : [blockKey]);
     if (isTauriRuntime()) {
-      return tauriInvoke<AppSnapshot>("submit_correction", { blockKey, planId });
+      return tauriInvoke<AppSnapshot>("submit_correction", { blockKeys: [...keys], planId });
     }
     const targetPlan = state.plans.find((p) => p.id === planId);
     const label = targetPlan
@@ -624,7 +625,7 @@ export const bridge = {
       : planId;
 
     state.blocks = state.blocks.map((b) => {
-      if (b.block_key !== blockKey) return b;
+      if (!keys.has(b.block_key) || b.is_blacklisted || b.is_idle) return b;
       return {
         ...b,
         unidentified: false,

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, ChevronDown, ChevronRight, Shield } from "lucide-react";
 import { CorrectionChips } from "../components/ledger/CorrectionChips";
 import { DayDial } from "../components/ledger/DayDial";
@@ -32,7 +32,7 @@ interface TodayOverviewProps {
   activities: ActivityBreakdownItemDto[];
   heatmap: HeatmapDayDto[];
   outboundLogs: OutboundLogDto[];
-  onCorrectBlock: (blockKey: string, planId: string) => void;
+  onCorrectBlock: (blockKey: string | string[], planId: string) => void;
   onOpenOutbound: () => void;
 }
 
@@ -66,6 +66,12 @@ export function TodayOverview({
   const [unknownOpen, setUnknownOpen] = useState(false);
   const [detailTab, setDetailTab] = useState<DetailTab>("activities");
   const [classifyingActId, setClassifyingActId] = useState<string | null>(null);
+  const selectedRow = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (detailTab === "timeline" && selectedKey) {
+      selectedRow.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [detailTab, selectedKey]);
 
   const orderedBlocks = [...blocks].sort((a, b) => b.end_utc_ms - a.end_utc_ms);
   const sortedActivities = [...activities].sort((a, b) => b.duration_ms - a.duration_ms);
@@ -257,7 +263,11 @@ export function TodayOverview({
               const tone = activityTone(item, plans);
               const badge = activityBadgeLabel(item, plans);
               const pct = Math.max(4, Math.round((item.duration_ms / maxActMs) * 100));
-              const linkedBlock = blocks.find((b) => b.block_key === item.block_key);
+              const keys = new Set(item.block_keys ?? [item.block_key]);
+              const linked = blocks.filter(b => keys.has(b.block_key) && !b.is_blacklisted && !b.is_idle);
+              const wholeBlocks = linked.length === keys.size &&
+                linked.reduce((sum, b) => sum + b.duration_ms, 0) === item.duration_ms;
+              const linkedBlock = linked[0];
               const isClassifying = classifyingActId === item.id;
 
               return (
@@ -303,15 +313,19 @@ export function TodayOverview({
 
                   {isClassifying && linkedBlock && (
                     <div className="activity-inline-fix dg-drawer-anim">
-                      <span className="muted-text">归入到：</span>
-                      <CorrectionChips
-                        block={linkedBlock}
-                        plans={plans}
-                        onPick={(planId) => {
-                          onCorrectBlock(linkedBlock.block_key, planId);
+                      {wholeBlocks ? <>
+                        <span className="muted-text">将 {linked.length} 段共 {formatDurationZh(item.duration_ms).text} 归入</span>
+                        <CorrectionChips block={linkedBlock} plans={plans} onPick={planId => {
+                          onCorrectBlock([...keys], planId);
                           setClassifyingActId(null);
-                        }}
-                      />
+                        }} />
+                      </> : <>
+                        <span className="muted-text">该事务与其他活动共用时间段，选择要查看的整段</span>
+                        {linked.map(b => <button type="button" className="dg-chip" key={b.block_key}
+                          onClick={() => {setDetailTab("timeline"); setSelectedKey(b.block_key); setClassifyingActId(null);}}>
+                          {formatLocalTime(b.start_utc_ms)}–{formatLocalTime(b.end_utc_ms)} · {formatDurationZh(b.duration_ms).text}
+                        </button>)}
+                      </>}
                     </div>
                   )}
                 </div>
@@ -330,6 +344,7 @@ export function TodayOverview({
               return (
                 <div
                   key={b.block_key}
+                  ref={isOpen ? selectedRow : undefined}
                   className={`today-block${isOpen ? " is-open" : ""}${
                     b.is_blacklisted ? " is-private" : ""
                   }`}

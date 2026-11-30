@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import type { DailySummaryDto, PlanDto } from "../../types/ledger";
 import { formatDurationZh } from "../../types/ledger";
@@ -27,6 +27,7 @@ export function LedgerReceipt({
   onToggleUnknown,
   unknownSlot,
 }: LedgerReceiptProps) {
+  const [expanded, setExpanded] = useState(false);
   const planRows = plans
     .map((plan, idx) => ({ plan, idx }))
     .filter(({ plan }) => plan.today_ms > 0)
@@ -36,12 +37,15 @@ export function LedgerReceipt({
     .filter(([name, ms]) => ms > 0 && isRoutineCategory(name, plans))
     .sort((a, b) => b[1] - a[1]);
 
+  const remaining = planRows.slice(2);
+  const otherMs = remaining.reduce((sum, p) => sum + p.plan.today_ms, 0);
+  const routineMs = routineRows.reduce((sum, [, ms]) => sum + ms, 0);
   const total = formatDurationZh(summary.total_ms);
 
   return (
     <div className={`dg-receipt dg-receipt-${density}`}>
-      <ul className="dg-receipt-list">
-        {planRows.map(({ plan, idx }) => (
+      <ul className={`dg-receipt-list${expanded ? " dg-receipt-scroll" : ""}`}>
+        {(expanded ? planRows : planRows.slice(0, 2)).map(({ plan, idx }) => (
           <li key={plan.id} className="dg-row">
             <i className={`dg-swatch tone-${planToneByIndex(idx)}`} />
             <span className="dg-row-label">{maskPlan(plan.name, idx, mask)}</span>
@@ -50,7 +54,15 @@ export function LedgerReceipt({
           </li>
         ))}
 
-        {routineRows.map(([name, ms]) => (
+        {!expanded && remaining.length > 0 && <li className="dg-row is-quiet">
+          <i className="dg-swatch tone-routine"/><span className="dg-row-label">其他计划 · {remaining.length} 项</span>
+          <span className="dg-row-val">{minutes(otherMs)} 分</span><span/>
+        </li>}
+        {!expanded && routineRows.length > 0 && <li className="dg-row is-quiet">
+          <i className="dg-swatch tone-routine"/><span className="dg-row-label">日常活动</span>
+          <span className="dg-row-val">{minutes(routineMs)} 分</span><span/>
+        </li>}
+        {expanded && routineRows.map(([name, ms]) => (
           <li key={name} className="dg-row is-quiet">
             <i className="dg-swatch tone-routine" />
             <span className="dg-row-label">{mask ? "日常" : routineLabel(name)}</span>
@@ -96,6 +108,10 @@ export function LedgerReceipt({
         )}
       </ul>
 
+      {(remaining.length > 0 || routineRows.length > 0) && <button type="button" className="btn-ghost btn-xs"
+        aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? "收起分类" : "查看全部分类"}
+      </button>}
       {unknownSlot}
 
       <div className="dg-rule" />

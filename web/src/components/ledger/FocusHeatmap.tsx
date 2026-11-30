@@ -66,7 +66,13 @@ export function FocusHeatmap({ days, plans, todayIso }: FocusHeatmapProps) {
           </p>
         </div>
 
-        <div className="dg-seg-pills" role="tablist" aria-label="热力图按计划筛选">
+        {plans.length > 3 ? (
+          <select className="select-sm heatmap-plan-filter" aria-label="热力图按计划筛选"
+            value={filterPlanId} onChange={e => setFilterPlanId(e.target.value)}>
+            <option value="all">全部计划</option>
+            {plans.map(plan => <option value={plan.id} key={plan.id}>{plan.name}</option>)}
+          </select>
+        ) : <div className="dg-seg-pills" role="tablist" aria-label="热力图按计划筛选">
           <button
             type="button"
             role="tab"
@@ -89,7 +95,7 @@ export function FocusHeatmap({ days, plans, todayIso }: FocusHeatmapProps) {
               {p.name}
             </button>
           ))}
-        </div>
+        </div>}
       </div>
 
       <div

@@ -9,11 +9,12 @@
 
 #![forbid(unsafe_code)]
 
-use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone};
-use dg_core::{
-    apply_user_corrections, build_blocks_and_attributions, AttributionStatus, BlockConfig,
-    CoreEngine, Plan, RulesConfig, SystemSignal, Todo, UserCorrection, UtcMs,
-};
+mod ledger_days;
+#[cfg(test)]
+mod ledger_tests;
+use chrono::{Duration as ChronoDuration, Local, NaiveDate};
+use dg_core::rules::BlacklistSettings;
+use dg_core::{AttributionStatus, CoreEngine, Plan, RulesConfig, SystemSignal, Todo};
 use dg_runtime::{IdleProbe, Runtime};
 use dg_storage::{Storage, TodoRow};
 use dg_win::{is_fullscreen_app_active, now_utc_and_mono, WinCollector, WinIdleProbe};
@@ -199,6 +200,7 @@ struct ActivityBreakdownItemDto {
     plan_id: String,
     plan_name: String,
     block_key: String,
+    block_keys: Vec<String>,
     is_unidentified: bool,
 }
 
@@ -261,6 +263,8 @@ fn save_widget_pos(path: &Path, pos: SavedWidgetPos) {
 }
 
 struct DesktopState {
+    blacklist: tokio::sync::watch::Sender<BlacklistSettings>,
+    history: Mutex<ledger_days::History>,
     db_path: PathBuf,
     settings_path: PathBuf,
     pos_path: PathBuf,
@@ -296,28 +300,33 @@ fn load_settings_file(path: &Path) -> PrivacySettingsDto {
         .unwrap_or_default()
 }
 
-fn save_settings_file(path: &Path, settings: &PrivacySettingsDto) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
+impl PrivacySettingsDto {
+    fn blacklist(&self) -> BlacklistSettings {
+        BlacklistSettings {
+            processes: self.blacklist_processes.clone(),
+            title_keywords: self.blacklist_keywords.clone(),
+        }
     }
 }
 
 fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
+    snapshot_for_date(state, Local::now().date_naive())
+}
+
+fn snapshot_for_date(state: &DesktopState, today: NaiveDate) -> Result<AppSnapshotDto, String> {
     let storage = state.open_storage()?;
-    let now_local = Local::now();
-    let today: NaiveDate = now_local.date_naive();
-    let offset_secs = now_local.offset().local_minus_utc();
+    let _read = storage.read_transaction().map_err(|e| e.to_string())?;
     let date_iso = today.format("%Y-%m-%d").to_string();
 
-    let (day_start, day_end) = UtcMs::local_day_bounds(today, offset_secs)
-        .ok_or_else(|| "invalid local day bounds".to_string())?;
-
-    let segments = storage
+    let day_start = ledger_days::midnight(today)?;
+    let day_end = ledger_days::midnight(today.succ_opt().ok_or("date overflow")?)?;
+    let raw = storage
         .query_segments_between(day_start, day_end)
-        .map_err(|e| format!("query segments: {e}"))?;
+        .map_err(|e| e.to_string())?;
+    let day = ledger_days::split_days(&raw, day_start.0, day_end.0)?
+        .remove(&today)
+        .unwrap_or_default();
+    let segments = &day.segments;
     let plans_raw = storage
         .list_plans(false)
         .map_err(|e| format!("list plans: {e}"))?;
@@ -345,16 +354,14 @@ fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
         })
         .collect();
 
-    let built = build_blocks_and_attributions(
-        &segments,
-        &plans_raw,
-        &core_todos,
-        &rule_cache,
-        &state.rules,
-        &BlockConfig::default(),
-    );
-    let final_blocks = apply_user_corrections(&built, &corrections);
-
+    let inputs = ledger_days::AttributionInputs {
+        plans: &plans_raw,
+        todos: &core_todos,
+        cache: &rule_cache,
+        rules: &state.rules,
+        corrections: &corrections,
+    };
+    let final_blocks = inputs.settle(&day);
     let plan_name_map: HashMap<&str, &str> = plans_raw
         .iter()
         .map(|p| (p.id.as_str(), p.name.as_str()))
@@ -369,7 +376,7 @@ fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
     let mut by_category: BTreeMap<String, u64> = BTreeMap::new();
     let mut plan_today_ms: HashMap<String, u64> = HashMap::new();
 
-    for seg in &segments {
+    for seg in segments {
         if seg.is_idle {
             possible_idle_ms = possible_idle_ms.saturating_add(seg.duration_ms());
         }
@@ -377,12 +384,15 @@ fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
 
     let mut block_dtos = Vec::with_capacity(final_blocks.len());
     for bb in &final_blocks {
+        if bb.block.merge_reason == "idle_block" {
+            continue;
+        }
         let dur = bb.duration_ms();
         let is_blacklisted = bb
             .attributions
             .iter()
             .any(|a| a.plan_id == "category:仅计时（黑名单）")
-            || bb.block.merge_reason == "blacklisted";
+            || bb.block.merge_reason == "blacklisted_block";
         let is_unidentified = !is_blacklisted
             && bb
                 .attributions
@@ -479,118 +489,79 @@ fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
     }
 
     // Aggregate top concrete activities from today's non-idle segments
-    struct ActAccum {
-        duration_ms: u64,
-        plan_id: String,
-        plan_name: String,
-        block_key: String,
-        is_unidentified: bool,
-    }
-    let mut act_map: HashMap<(String, String), ActAccum> = HashMap::new();
-    for seg in &segments {
-        if seg.is_idle {
-            continue;
-        }
-        let app = seg
-            .process_name
-            .clone()
-            .unwrap_or_else(|| "未知进程".to_string());
+    let mut act_map = BTreeMap::new();
+    for seg in segments
+        .iter()
+        .filter(|s| !s.is_idle && s.duration_ms() > 0)
+    {
+        let app = if seg.is_blacklisted {
+            "私密活动".to_string()
+        } else {
+            seg.process_name
+                .clone()
+                .unwrap_or_else(|| "未知进程".into())
+        };
         let detail = if seg.is_blacklisted {
-            "隐私黑名单（仅计时）".to_string()
+            "仅计时".to_string()
         } else {
             seg.title
                 .as_ref()
-                .map(|t| t.expose().chars().take(48).collect::<String>())
-                .filter(|s| !s.trim().is_empty())
+                .map(|t| t.expose().to_owned())
+                .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| seg.category.clone())
         };
-        let matching_block = block_dtos.iter().find(|b| {
-            seg.start_utc_ms.as_i64() >= b.start_utc_ms && seg.start_utc_ms.as_i64() < b.end_utc_ms
-        });
-        let (plan_id, plan_name, bkey, is_unk) = if let Some(mb) = matching_block {
-            let first = mb.attributions.first();
-            (
-                first
-                    .map(|a| a.plan_id.clone())
-                    .unwrap_or_else(|| "unidentified".to_string()),
-                first
-                    .map(|a| a.plan_name.clone())
-                    .unwrap_or_else(|| "待归类".to_string()),
-                mb.block_key.clone(),
-                mb.unidentified,
-            )
-        } else {
-            (
-                format!("category:{}", seg.category),
-                seg.category.clone(),
-                String::new(),
-                false,
-            )
+        let Some(block) = block_dtos
+            .iter()
+            .find(|b| seg.start_utc_ms.0 >= b.start_utc_ms && seg.start_utc_ms.0 < b.end_utc_ms)
+        else {
+            continue;
         };
-        let entry = act_map.entry((app, detail)).or_insert(ActAccum {
-            duration_ms: 0,
-            plan_id,
-            plan_name,
-            block_key: bkey,
-            is_unidentified: is_unk,
-        });
-        entry.duration_ms = entry.duration_ms.saturating_add(seg.duration_ms());
+        let Some(first) = block.attributions.first() else {
+            continue;
+        };
+        let plan_id = if block.is_blacklisted {
+            "blacklisted".to_string()
+        } else {
+            first.plan_id.clone()
+        };
+        let key = (app, detail, plan_id);
+        let row = act_map
+            .entry(key.clone())
+            .or_insert_with(|| ActivityBreakdownItemDto {
+                id: format!("activity:{}:{}", seg.start_utc_ms.0, seg.start_mono_ms.0),
+                app: key.0,
+                detail: key.1.chars().take(48).collect(),
+                plan_id: key.2,
+                plan_name: first.plan_name.clone(),
+                duration_ms: 0,
+                block_key: block.block_key.clone(),
+                block_keys: Vec::new(),
+                is_unidentified: block.unidentified,
+            });
+        row.duration_ms += seg.duration_ms();
+        if row.block_keys.last() != Some(&block.block_key) {
+            row.block_keys.push(block.block_key.clone());
+        }
     }
-
-    let mut activities: Vec<ActivityBreakdownItemDto> = act_map
-        .into_iter()
-        .enumerate()
-        .map(|(idx, ((app, detail), acc))| ActivityBreakdownItemDto {
-            id: format!("act_{idx}"),
-            app,
-            detail,
-            duration_ms: acc.duration_ms,
-            plan_id: acc.plan_id,
-            plan_name: acc.plan_name,
-            block_key: acc.block_key,
-            is_unidentified: acc.is_unidentified,
-        })
-        .collect();
+    let mut activities = act_map.into_values().collect::<Vec<_>>();
     activities.sort_by_key(|a| std::cmp::Reverse(a.duration_ms));
     activities.truncate(12);
-
-    // 24-week (168-day) heatmap from SQLite segments
-    let start_date = today - ChronoDuration::days(167);
-    let (hm_start, _) = UtcMs::local_day_bounds(start_date, offset_secs)
-        .ok_or_else(|| "invalid heatmap start date".to_string())?;
-    let hm_segments = storage
-        .query_segments_between(hm_start, day_end)
-        .map_err(|e| format!("heatmap query: {e}"))?;
-    let mut day_totals: HashMap<String, u64> = HashMap::new();
-    for seg in &hm_segments {
-        if seg.is_idle {
-            continue;
-        }
-        if let Some(dt) = chrono::DateTime::from_timestamp_millis(seg.start_utc_ms.as_i64()) {
-            let local_dt = Local.from_utc_datetime(&dt.naive_utc());
-            let key = format!(
-                "{:04}-{:02}-{:02}",
-                local_dt.year(),
-                local_dt.month(),
-                local_dt.day()
-            );
-            *day_totals.entry(key).or_insert(0) += seg.duration_ms();
-        }
-    }
-
+    let mut history = state
+        .history
+        .lock()
+        .map_err(|_| "history lock unavailable")?;
+    history.refresh(&storage, day_start, &inputs)?;
     let mut heatmap = Vec::with_capacity(168);
     for offset in (0..168).rev() {
         let d = today - ChronoDuration::days(offset);
         let iso = d.format("%Y-%m-%d").to_string();
-        let ms = if offset == 0 {
-            total_ms
+        let (ms, by_plan) = if offset == 0 {
+            (
+                total_ms,
+                plan_today_ms.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            )
         } else {
-            day_totals.get(&iso).copied().unwrap_or(0)
-        };
-        let by_plan = if offset == 0 {
-            plan_today_ms.iter().map(|(k, v)| (k.clone(), *v)).collect()
-        } else {
-            BTreeMap::new()
+            history.days.get(&d).cloned().unwrap_or_default()
         };
         heatmap.push(HeatmapDayDto {
             date: iso,
@@ -603,6 +574,7 @@ fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
         .into_iter()
         .map(|p| {
             let today_ms = plan_today_ms.get(&p.id).copied().unwrap_or(0);
+            let total_ms = today_ms + history.totals.get(&p.id).copied().unwrap_or(0);
             PlanDto {
                 id: p.id,
                 name: p.name,
@@ -611,7 +583,7 @@ fn build_snapshot(state: &DesktopState) -> Result<AppSnapshotDto, String> {
                 repos: p.repos,
                 domains: p.domains,
                 today_ms,
-                total_ms: today_ms,
+                total_ms,
             }
         })
         .collect();
@@ -881,20 +853,22 @@ fn add_plan(state: State<'_, DesktopState>, input: AddPlanInput) -> Result<AppSn
 #[tauri::command]
 fn submit_correction(
     state: State<'_, DesktopState>,
-    block_key: String,
+    block_key: Option<String>,
+    block_keys: Option<Vec<String>>,
     plan_id: String,
 ) -> Result<AppSnapshotDto, String> {
-    let storage = state.open_storage()?;
+    let mut storage = state.open_storage()?;
+    let mut keys = block_keys.unwrap_or_default();
+    keys.extend(block_key);
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return Err("No blocks selected".into());
+    }
     let (utc_ms, _) = now_utc_and_mono();
-    let corr = UserCorrection {
-        block_key,
-        plan_id: Some(plan_id),
-        created_utc_ms: utc_ms,
-        note: None,
-    };
     storage
-        .insert_user_correction(&corr)
-        .map_err(|e| format!("insert correction: {e}"))?;
+        .correct_blocks(&keys, &plan_id, utc_ms)
+        .map_err(|e| e.to_string())?;
     build_snapshot(&state)
 }
 
@@ -915,7 +889,20 @@ fn save_privacy_settings(
     state: State<'_, DesktopState>,
     partial: PrivacySettingsPatch,
 ) -> Result<AppSnapshotDto, String> {
-    if let Ok(mut guard) = state.settings.lock() {
+    update_privacy_settings(&state, partial)?;
+    build_snapshot(&state)
+}
+
+fn update_privacy_settings(
+    state: &DesktopState,
+    partial: PrivacySettingsPatch,
+) -> Result<(), String> {
+    {
+        let mut saved = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock unavailable")?;
+        let mut guard = saved.clone();
         if let Some(v) = partial.outbound_level {
             guard.outbound_level = v;
         }
@@ -940,9 +927,17 @@ fn save_privacy_settings(
         if let Some(v) = partial.retention_days {
             guard.retention_days = v;
         }
-        save_settings_file(&state.settings_path, &guard);
+        let json = serde_json::to_vec_pretty(&guard).map_err(|e| e.to_string())?;
+        let pending = state.settings_path.with_extension("tmp");
+        std::fs::write(&pending, json).map_err(|e| e.to_string())?;
+        std::fs::rename(pending, &state.settings_path).map_err(|e| e.to_string())?;
+        let blacklist = guard.blacklist();
+        if blacklist != saved.blacklist() {
+            state.blacklist.send_replace(blacklist);
+        }
+        *saved = guard;
     }
-    build_snapshot(&state)
+    Ok(())
 }
 
 #[tauri::command]
@@ -1035,7 +1030,11 @@ async fn start_widget_drag(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_background_collector(db_path: PathBuf, rules: RulesConfig) {
+fn spawn_background_collector(
+    db_path: PathBuf,
+    rules: RulesConfig,
+    blacklist: tokio::sync::watch::Receiver<BlacklistSettings>,
+) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1068,7 +1067,8 @@ fn spawn_background_collector(db_path: PathBuf, rules: RulesConfig) {
 
             let engine = CoreEngine::new(rules);
             let probe = Arc::new(DesktopIdleProbe(WinIdleProbe::new()));
-            let runtime = Runtime::with_idle_probe(engine, storage, probe, tx);
+            let runtime = Runtime::with_idle_probe(engine, storage, probe, tx)
+                .with_blacklist_updates(blacklist);
             if let Err(err) = runtime.run(rx).await {
                 warn!(%err, "DriftGuard runtime actor exited with error");
             }
@@ -1113,9 +1113,14 @@ pub fn run() {
     let user_wants_visible = Arc::new(AtomicBool::new(true));
     let hidden_by_fullscreen = Arc::new(AtomicBool::new(false));
 
-    spawn_background_collector(db_path.clone(), rules.clone());
+    let mut collector_rules = rules.clone();
+    collector_rules.blacklist = settings.blacklist();
+    let (blacklist, updates) = tokio::sync::watch::channel(collector_rules.blacklist.clone());
+    spawn_background_collector(db_path.clone(), collector_rules, updates);
 
     let state = DesktopState {
+        blacklist,
+        history: Mutex::default(),
         db_path,
         settings_path,
         pos_path: pos_path.clone(),
