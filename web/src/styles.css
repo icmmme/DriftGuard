@@ -2980,6 +2980,17 @@ button.dg-row.is-unknown:hover {
   gap: 14px;
 }
 
+.koma-arc-desk.is-desktop-main {
+  padding: 0;
+}
+
+.koma-arc-desk.is-desktop-main .koma-arc-win {
+  max-width: none;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+
 .koma-studio-island-wrap {
   display: flex;
   justify-content: center;
@@ -3175,13 +3186,65 @@ button.dg-row.is-unknown:hover {
   color: var(--arc-page-ink);
 }
 
-.koma-arc-page {
+.koma-arc-page-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   background: var(--arc-page-bg);
   color: var(--arc-page-ink);
   border-radius: 14px;
+  overflow: hidden;
+}
+
+.koma-win-bar {
+  height: 34px;
+  padding: 6px 10px 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.koma-win-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.koma-win-btn {
+  width: 28px;
+  height: 24px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--arc-page-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.koma-win-btn:hover {
+  background: var(--arc-hover);
+  color: var(--arc-page-ink);
+}
+
+.koma-win-btn.is-close:hover {
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+}
+
+.koma-arc-page {
+  flex: 1;
   padding: 38px 50px;
   overflow-y: auto;
   min-height: 0;
+}
+
+.koma-arc-desk.is-desktop-main .koma-arc-page {
+  padding: 12px 50px 38px;
 }
 
 .ed-page-stack {

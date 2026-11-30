@@ -772,7 +772,9 @@ fn ensure_main_panel(app: &AppHandle) -> Result<(), String> {
         "main",
         WebviewUrl::App("index.html?window=main".into()),
     )
-    .title("Koma — 每一帧专注，连成一天。")
+    .title("Koma")
+    .decorations(false)
+    .shadow(true)
     .inner_size(1140.0, 760.0)
     .min_inner_size(840.0, 580.0)
     .center()
@@ -1012,6 +1014,44 @@ fn sync_widget_skin(
 async fn start_widget_drag(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("widget") {
         let _ = win.start_dragging();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_main_drag(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.start_dragging();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn minimize_main_panel(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.minimize();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_maximize_main_panel(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let is_max = win.is_maximized().unwrap_or(false);
+        if is_max {
+            let _ = win.unmaximize();
+            return Ok(false);
+        }
+        let _ = win.maximize();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+async fn hide_main_panel(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
     }
     Ok(())
 }
@@ -1258,6 +1298,10 @@ pub fn run() {
             resize_widget_window,
             sync_widget_skin,
             start_widget_drag,
+            start_main_drag,
+            minimize_main_panel,
+            toggle_maximize_main_panel,
+            hide_main_panel,
         ])
         .run(tauri::generate_context!());
 

@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Moon, Settings, Sun } from "lucide-react";
+import { useEffect, useState, type MouseEvent } from "react";
+import { Copy, Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
 import { bridge } from "./api/bridge";
 import { desktopApi } from "./api/tauri";
 import { BrandMark } from "./components/BrandMark";
@@ -70,6 +70,20 @@ export function App() {
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
+
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  const handleTitleMouseDown = (e: MouseEvent<HTMLElement>) => {
+    if (windowKind !== "main" || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button, a, input, select, textarea")) return;
+    void desktopApi.startMainDrag();
+  };
+
+  const handleTitleDoubleClick = (e: MouseEvent<HTMLElement>) => {
+    if (windowKind !== "main") return;
+    if ((e.target as HTMLElement).closest("button, a, input, select, textarea")) return;
+    void desktopApi.toggleMaximizeMain().then(setIsMaximized);
+  };
 
   if (!snapshot) {
     return windowKind === "widget" ? null : (
@@ -159,7 +173,9 @@ export function App() {
   };
 
   return (
-    <div className={`koma-arc-desk${windowKind === "studio" ? " is-studio" : ""}`}>
+    <div
+      className={`koma-arc-desk${windowKind === "studio" ? " is-studio" : ""}${windowKind === "main" ? " is-desktop-main" : ""}`}
+    >
       {/* Browser preview shows floating glance widget in its natural position */}
       {windowKind === "studio" && dockMode !== "hotkey_only" && (
         <div className={dockMode === "free" ? "koma-studio-orb-wrap" : "koma-studio-island-wrap"}>
@@ -175,7 +191,11 @@ export function App() {
 
       <div className="koma-arc-win">
         <aside className="koma-arc-side">
-          <div className="koma-arc-brand-row">
+          <div
+            className="koma-arc-brand-row"
+            onMouseDown={handleTitleMouseDown}
+            onDoubleClick={handleTitleDoubleClick}
+          >
             <div className="koma-arc-brand">
               <BrandMark size={20} framed />
               <span>Koma</span>
@@ -277,50 +297,90 @@ export function App() {
           </div>
         </aside>
 
-        <main className="koma-arc-page">
-          {activeTab === "today" && (
-            <TodayPage
-              summary={snapshot.summary}
-              blocks={snapshot.blocks}
-              plans={snapshot.plans}
-              activities={snapshot.activities}
-              heatmap={snapshot.heatmap}
-              outboundLogs={snapshot.outbound_logs}
-              filterPlanId={filterPlanId}
-              onClearFilter={() => setFilterPlanId(null)}
-              onCorrectBlock={handleCorrectBlock}
-            />
+        <div className="koma-arc-page-shell">
+          {windowKind === "main" && (
+            <div
+              className="koma-win-bar"
+              onMouseDown={handleTitleMouseDown}
+              onDoubleClick={handleTitleDoubleClick}
+            >
+              <div className="koma-win-controls">
+                <button
+                  type="button"
+                  className="koma-win-btn"
+                  aria-label="最小化"
+                  title="最小化"
+                  onClick={() => void desktopApi.minimizeMain()}
+                >
+                  <Minus size={13} strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  className="koma-win-btn"
+                  aria-label={isMaximized ? "还原窗口" : "最大化"}
+                  title={isMaximized ? "还原" : "最大化"}
+                  onClick={() => void desktopApi.toggleMaximizeMain().then(setIsMaximized)}
+                >
+                  {isMaximized ? <Copy size={11.5} strokeWidth={1.75} /> : <Square size={11.5} strokeWidth={1.75} />}
+                </button>
+                <button
+                  type="button"
+                  className="koma-win-btn is-close"
+                  aria-label="隐藏到托盘"
+                  title="隐藏到托盘"
+                  onClick={() => void desktopApi.hideMain()}
+                >
+                  <X size={13.5} strokeWidth={1.75} />
+                </button>
+              </div>
+            </div>
           )}
 
-          {activeTab === "todos" && (
-            <TodosPage
-              plans={snapshot.plans}
-              todos={snapshot.todos}
-              onAddTodo={handleAddTodo}
-              onToggleTodo={handleToggleTodo}
-            />
-          )}
+          <main className="koma-arc-page">
+            {activeTab === "today" && (
+              <TodayPage
+                summary={snapshot.summary}
+                blocks={snapshot.blocks}
+                plans={snapshot.plans}
+                activities={snapshot.activities}
+                heatmap={snapshot.heatmap}
+                outboundLogs={snapshot.outbound_logs}
+                filterPlanId={filterPlanId}
+                onClearFilter={() => setFilterPlanId(null)}
+                onCorrectBlock={handleCorrectBlock}
+              />
+            )}
 
-          {activeTab === "goals" && (
-            <PlansPage
-              plans={snapshot.plans}
-              activities={snapshot.activities}
-              ruleCache={snapshot.rule_cache}
-              onAddPlan={handleAddPlan}
-              onBlacklistRule={handleBlacklistRule}
-            />
-          )}
+            {activeTab === "todos" && (
+              <TodosPage
+                plans={snapshot.plans}
+                todos={snapshot.todos}
+                onAddTodo={handleAddTodo}
+                onToggleTodo={handleToggleTodo}
+              />
+            )}
 
-          {activeTab === "settings" && (
-            <SettingsPage
-              settings={snapshot.settings}
-              outboundLogs={snapshot.outbound_logs}
-              dockMode={dockMode}
-              onSelectDockMode={handleSelectDockMode}
-              onSaveSettings={handleSaveSettings}
-            />
-          )}
-        </main>
+            {activeTab === "goals" && (
+              <PlansPage
+                plans={snapshot.plans}
+                activities={snapshot.activities}
+                ruleCache={snapshot.rule_cache}
+                onAddPlan={handleAddPlan}
+                onBlacklistRule={handleBlacklistRule}
+              />
+            )}
+
+            {activeTab === "settings" && (
+              <SettingsPage
+                settings={snapshot.settings}
+                outboundLogs={snapshot.outbound_logs}
+                dockMode={dockMode}
+                onSelectDockMode={handleSelectDockMode}
+                onSaveSettings={handleSaveSettings}
+              />
+            )}
+          </main>
+        </div>
       </div>
     </div>
   );

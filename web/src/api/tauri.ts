@@ -61,4 +61,24 @@ export const desktopApi = {
     if (!isTauriRuntime()) return;
     await tauriInvoke<void>("start_widget_drag");
   },
+
+  async startMainDrag(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke<void>("start_main_drag");
+  },
+
+  async minimizeMain(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke<void>("minimize_main_panel");
+  },
+
+  async toggleMaximizeMain(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return await tauriInvoke<boolean>("toggle_maximize_main_panel");
+  },
+
+  async hideMain(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await tauriInvoke<void>("hide_main_panel");
+  },
 };
