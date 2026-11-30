@@ -41,7 +41,7 @@ export function renderConceptWidget(id: WidgetConceptId, props: WidgetConceptPro
     case "dark-card":
       return <ClassicScopedWidget scopedTheme="dark" {...props} />;
     case "eink-card":
-      return <ClassicScopedWidget scopedTheme="eink" {...props} />;
+      return <ClassicScopedWidget scopedTheme="paper" {...props} />;
     case "braun":
       return <BraunWidget {...props} />;
     case "receipt":

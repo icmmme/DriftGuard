@@ -1,4 +1,4 @@
-export type ThemeId = "paper" | "dark" | "eink";
+export type ThemeId = "paper" | "dark";
 
 export interface ThemeMeta {
   id: ThemeId;
@@ -13,42 +13,31 @@ export interface ThemeMeta {
   };
 }
 
-/**
- * Three visually distinct skins sharing one fixed layout skeleton.
- * The former night / glass / minimal skins are merged into `dark`.
- */
 export const THEMES: ThemeMeta[] = [
   {
     id: "paper",
-    name: "纸面",
-    shortName: "纸面",
-    tagline: "暖米纸张 · 白天默认",
-    swatches: { canvas: "#ebe3d1", card: "#faf7f0", accent: "#c4572f", ink: "#2b2822" },
+    name: "Daylight 晨雾",
+    shortName: "浅色",
+    tagline: "柔和彩色空间光 · 浅霜磨砂侧栏 · 纯白编辑画布",
+    swatches: { canvas: "#e0e7ff", card: "#ffffff", accent: "#4f46e5", ink: "#111111" },
   },
   {
     id: "dark",
-    name: "暖炭暗色",
-    shortName: "暗色",
-    tagline: "暖炭手账 · 1px 细线无雾斑",
-    swatches: { canvas: "#151411", card: "#1f1d19", accent: "#d46d4a", ink: "#ede9e0" },
-  },
-  {
-    id: "eink",
-    name: "墨水屏",
-    shortName: "墨水屏",
-    tagline: "纯黑白高对比 · 纹样区分",
-    swatches: { canvas: "#f1f1ee", card: "#ffffff", accent: "#111111", ink: "#111111" },
+    name: "Midnight 午夜",
+    shortName: "深色",
+    tagline: "深靛极光暗底 · 暗灰磨砂侧栏 · 深空曜石画布",
+    swatches: { canvas: "#0d101c", card: "#11131a", accent: "#7dd3fc", ink: "#f4f4f5" },
   },
 ];
 
 const STORAGE_KEY = "dg_theme";
-const LEGACY_DARK_IDS = new Set(["night", "glass", "minimal"]);
+const LEGACY_DARK_IDS = new Set(["night", "glass", "minimal", "dark"]);
 
 export function loadSavedTheme(): ThemeId {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw && LEGACY_DARK_IDS.has(raw)) return "dark";
-    if (THEMES.some((t) => t.id === raw)) return raw as ThemeId;
+    if (raw === "paper" || raw === "eink") return "paper";
   } catch {
     // Ignore storage access errors in restricted webviews.
   }

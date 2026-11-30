@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DriftGuard",
+  "productName": "Koma",
   "version": "0.1.0",
-  "identifier": "com.driftguard.desktop",
+  "identifier": "com.koma.desktop",
   "build": {
     "beforeDevCommand": "pnpm.cmd --dir ../web run dev",
     "devUrl": "http://localhost:1420",
@@ -13,10 +13,10 @@
     "windows": [
       {
         "label": "widget",
-        "title": "DriftGuard",
+        "title": "Koma",
         "url": "index.html?window=widget",
-        "width": 354,
-        "height": 266,
+        "width": 360,
+        "height": 124,
         "resizable": false,
         "decorations": false,
         "transparent": true,

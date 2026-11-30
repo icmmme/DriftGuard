@@ -1,467 +1,374 @@
 import { useState } from "react";
-import { Check, Lock, Plus, Send, ShieldCheck, X } from "lucide-react";
-import type { OutboundPrivacyLevel, PrivacySettingsDto } from "../types/ledger";
+import { ChevronDown, ChevronRight, Plus, X } from "lucide-react";
+import type { DesktopDockMode } from "../components/widgets/types";
+import type {
+  OutboundLogDto,
+  OutboundPrivacyLevel,
+  PrivacySettingsDto,
+} from "../types/ledger";
+import { OutboundLogPage } from "./OutboundLogPage";
 
 interface SettingsPageProps {
   settings: PrivacySettingsDto;
+  outboundLogs: OutboundLogDto[];
+  dockMode: DesktopDockMode;
+  onSelectDockMode: (mode: DesktopDockMode) => void;
   onSaveSettings: (partial: Partial<PrivacySettingsDto>) => void;
 }
 
-const OUTBOUND_LEVELS: Array<{
+const DOCK_OPTIONS: Array<{ id: DesktopDockMode; label: string }> = [
+  { id: "top_island", label: "顶部灵动岛" },
+  { id: "free", label: "桌面小块" },
+  { id: "hotkey_only", label: "仅快捷键" },
+];
+
+const RECOGNITION_MODES: Array<{
   value: OutboundPrivacyLevel;
-  title: string;
-  desc: string;
-  sentItems: string[];
+  label: string;
+  hint: string;
 }> = [
   {
     value: "local_only",
-    title: "纯本地（零外发）",
-    desc: "所有归类只用本地规则、缓存和关键词匹配，绝不联网。",
-    sentItems: ["无任何数据离开你的电脑"],
+    label: "仅本地",
+    hint: "完全离线运行，不发送任何窗口信息到网络",
   },
   {
     value: "text_only",
-    title: "只发脱敏文字（推荐）",
-    desc: "仅在本地拿不准的长时段，发送脱敏后的软件名、域名路径与标题线索。",
-    sentItems: ["脱敏后的软件名与网页域名", "去除路径/编号后的简短窗口线索"],
+    label: "AI 辅助",
+    hint: "仅当本地规则拿不准时，用 AI 辅助判断（不传截图）",
   },
   {
     value: "allow_screenshots",
-    title: "允许必要时发截图",
-    desc: "文字线索仍看不清时，再发送裁剪后的当前窗口截图给视觉模型。",
-    sentItems: ["脱敏后的软件名与网页域名", "必要时附带一张裁剪后的当前窗口截图"],
+    label: "AI + 识图",
+    hint: "文字线索仍不明确时，才补充当前窗口裁剪图",
   },
 ];
 
-const ALWAYS_LOCAL_ITEMS = [
-  "密码管理器、无痕/隐私浏览窗口",
-  "聊天正文、邮件正文、剪贴板与按键内容",
-  "本地 SQLite 账本数据库与历史明细",
-];
-
-const PRIVACY_PRESETS: Array<{
+const IGNORE_SWITCHES: Array<{
   id: string;
   label: string;
-  hint: string;
+  desc: string;
   processes: string[];
   keywords: string[];
 }> = [
   {
     id: "passwords",
-    label: "密码管理器",
-    hint: "KeePassXC / 1Password / Bitwarden",
+    label: "忽略密码管理器",
+    desc: "自动跳过各类密码与密钥管理应用",
     processes: ["keepassxc.exe", "1password.exe", "bitwarden.exe"],
     keywords: [],
   },
   {
     id: "incognito",
-    label: "浏览器无痕窗口",
-    hint: "InPrivate / 无痕 / 隐身",
+    label: "忽略无痕浏览窗口",
+    desc: "自动跳过浏览器的隐私与无痕模式",
     processes: [],
     keywords: ["InPrivate", "无痕", "隐身"],
   },
-  {
-    id: "banking",
-    label: "网银与支付页面",
-    hint: "网上银行 / 支付宝 / 收银台",
-    processes: [],
-    keywords: ["网上银行", "收银台"],
-  },
-  {
-    id: "chat",
-    label: "私人聊天窗口",
-    hint: "WeChat / Telegram",
-    processes: ["WeChat.exe", "Telegram.exe"],
-    keywords: [],
-  },
 ];
 
-const MODEL_PRESETS = [
-  {
-    id: "deepseek",
-    label: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
-    note: "性价比高，中文归类准",
-  },
-  {
-    id: "qwen",
-    label: "通义千问",
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    model: "qwen-plus",
-    note: "国内直连稳定",
-  },
-  {
-    id: "glm",
-    label: "智谱 GLM",
-    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    model: "glm-4-flash",
-    note: "响应快、免费/低价档丰富",
-  },
-  {
-    id: "ollama",
-    label: "本地 Ollama（不出网）",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    model: "qwen2.5:7b",
-    note: "数据完全留在本机",
-  },
-];
+export function SettingsPage({
+  settings,
+  outboundLogs,
+  dockMode,
+  onSelectDockMode,
+  onSaveSettings,
+}: SettingsPageProps) {
+  const [newRule, setNewRule] = useState("");
+  const [textBaseUrl, setTextBaseUrl] = useState(settings.text_model_base_url);
+  const [textModel, setTextModel] = useState(settings.text_model_name);
+  const [visionBaseUrl, setVisionBaseUrl] = useState(settings.vision_model_base_url);
+  const [visionModel, setVisionModel] = useState(settings.vision_model_name);
+  const [showMoreIgnore, setShowMoreIgnore] = useState(false);
+  const [showOutboundAudit, setShowOutboundAudit] = useState(false);
+  const [savedToast, setSavedToast] = useState(false);
 
-const RETENTION_OPTIONS = [
-  { days: 7, label: "7 天" },
-  { days: 30, label: "30 天（推荐）" },
-  { days: 90, label: "90 天" },
-  { days: 365, label: "1 年" },
-];
+  const isSwitchOn = (item: (typeof IGNORE_SWITCHES)[number]) =>
+    item.processes.every((p) => settings.blacklist_processes.includes(p)) &&
+    item.keywords.every((k) => settings.blacklist_keywords.includes(k));
 
-export function SettingsPage({ settings, onSaveSettings }: SettingsPageProps) {
-  const [newProc, setNewProc] = useState("");
-  const [newKeyword, setNewKeyword] = useState("");
-  const [showVision, setShowVision] = useState(
-    Boolean(settings.vision_model_base_url || settings.vision_model_name)
-  );
-
-  const currentLevel =
-    OUTBOUND_LEVELS.find((o) => o.value === settings.outbound_level) ?? OUTBOUND_LEVELS[1];
-
-  const isPresetActive = (preset: (typeof PRIVACY_PRESETS)[number]) => {
-    const procOk = preset.processes.every((p) => settings.blacklist_processes.includes(p));
-    const kwOk = preset.keywords.every((k) => settings.blacklist_keywords.includes(k));
-    return procOk && kwOk;
-  };
-
-  const togglePreset = (preset: (typeof PRIVACY_PRESETS)[number]) => {
-    const active = isPresetActive(preset);
+  const toggleSwitch = (item: (typeof IGNORE_SWITCHES)[number]) => {
+    const active = isSwitchOn(item);
     if (active) {
       onSaveSettings({
-        blacklist_processes: settings.blacklist_processes.filter(
-          (p) => !preset.processes.includes(p)
-        ),
-        blacklist_keywords: settings.blacklist_keywords.filter(
-          (k) => !preset.keywords.includes(k)
-        ),
+        blacklist_processes: settings.blacklist_processes.filter((x) => !item.processes.includes(x)),
+        blacklist_keywords: settings.blacklist_keywords.filter((x) => !item.keywords.includes(x)),
       });
     } else {
       onSaveSettings({
-        blacklist_processes: Array.from(
-          new Set([...settings.blacklist_processes, ...preset.processes])
-        ),
-        blacklist_keywords: Array.from(
-          new Set([...settings.blacklist_keywords, ...preset.keywords])
-        ),
+        blacklist_processes: Array.from(new Set([...settings.blacklist_processes, ...item.processes])),
+        blacklist_keywords: Array.from(new Set([...settings.blacklist_keywords, ...item.keywords])),
       });
     }
   };
 
-  const addBlacklistProcess = (e: React.FormEvent) => {
-    e.preventDefault();
-    const val = newProc.trim();
-    if (!val || settings.blacklist_processes.includes(val)) return;
+  const commitModel = () => {
     onSaveSettings({
-      blacklist_processes: [...settings.blacklist_processes, val],
+      text_model_base_url: textBaseUrl,
+      text_model_name: textModel,
+      vision_model_base_url: visionBaseUrl,
+      vision_model_name: visionModel,
     });
-    setNewProc("");
+    setSavedToast(true);
+    window.setTimeout(() => setSavedToast(false), 1600);
   };
 
-  const addBlacklistKeyword = (e: React.FormEvent) => {
-    e.preventDefault();
-    const val = newKeyword.trim();
-    if (!val || settings.blacklist_keywords.includes(val)) return;
-    onSaveSettings({
-      blacklist_keywords: [...settings.blacklist_keywords, val],
-    });
-    setNewKeyword("");
-  };
+  const activeRec = RECOGNITION_MODES.find((r) => r.value === settings.outbound_level);
 
   return (
-    <div className="page-stack">
-      {/* 1. Data Boundary Level + Live Visual Comparison */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h3>数据外发边界</h3>
-            <p className="muted-text">
-              选定档位后，下方会明确标出哪些数据永远留在本机、哪些会被脱敏发出
-            </p>
-          </div>
+    <div className="ed-page-stack">
+      <header className="ed-header ed-header-compact">
+        <div>
+          <div className="ed-kicker">Settings</div>
+          <h2 className="ed-title ed-title-sm">偏好设置</h2>
         </div>
+      </header>
 
-        <div className="radio-grid">
-          {OUTBOUND_LEVELS.map((opt) => (
-            <label
-              key={opt.value}
-              className={`radio-card ${
-                settings.outbound_level === opt.value ? "radio-card-active" : ""
-              }`}
-            >
-              <input
-                type="radio"
-                name="outbound_level"
-                checked={settings.outbound_level === opt.value}
-                onChange={() => onSaveSettings({ outbound_level: opt.value })}
-              />
-              <div>
-                <strong>{opt.title}</strong>
-                <p className="muted-text">{opt.desc}</p>
-              </div>
-            </label>
-          ))}
-        </div>
-
-        <div className="boundary-compare">
-          <div className="boundary-col is-local">
-            <div className="boundary-col-head">
-              <Lock size={14} />
-              <strong>始终留在你的电脑里</strong>
+      {/* Group 1: General & Widget */}
+      <section className="stg-group">
+        <div className="stg-group-title">通用与浮窗</div>
+        <div className="stg-box">
+          <div className="stg-row">
+            <div className="stg-row-text">
+              <strong>桌面显示形态</strong>
+              <span>按 Alt + D 可随时显示或隐藏浮窗</span>
             </div>
-            <ul>
-              {ALWAYS_LOCAL_ITEMS.map((item) => (
-                <li key={item}>{item}</li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="boundary-col is-sent">
-            <div className="boundary-col-head">
-              <Send size={14} />
-              <strong>当前档位可能发给模型</strong>
-            </div>
-            <ul>
-              {currentLevel.sentItems.map((item) => (
-                <li key={item}>{item}</li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </section>
-
-      {/* 2. Blacklist with One-Click Common Privacy Scenarios */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h3>隐私黑名单（只记时长，不看内容）</h3>
-            <p className="muted-text">
-              命中以下场景时，系统立即忽略窗口标题与网页地址，只统计使用了几分钟
-            </p>
-          </div>
-        </div>
-
-        <div className="preset-grid">
-          {PRIVACY_PRESETS.map((preset) => {
-            const active = isPresetActive(preset);
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                className={`preset-toggle${active ? " is-active" : ""}`}
-                aria-pressed={active}
-                onClick={() => togglePreset(preset)}
-              >
-                <span className="preset-toggle-check">
-                  {active ? <Check size={13} /> : <ShieldCheck size={13} />}
-                </span>
-                <span className="preset-toggle-text">
-                  <strong>{preset.label}</strong>
-                  <small>{preset.hint}</small>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="two-col-grid settings-custom-blacklist">
-          <div>
-            <h4 className="settings-subhead">自定义屏蔽软件</h4>
-            <form className="inline-form" onSubmit={addBlacklistProcess}>
-              <input
-                type="text"
-                className="input-sm"
-                placeholder="输入进程名，如 keepassxc.exe"
-                value={newProc}
-                onChange={(e) => setNewProc(e.target.value)}
-              />
-              <button type="submit" className="btn-primary btn-xs">
-                <Plus size={13} /> 添加
-              </button>
-            </form>
-            <div className="chip-list">
-              {settings.blacklist_processes.map((proc) => (
-                <span key={proc} className="pill-neutral">
-                  {proc}
-                  <button
-                    type="button"
-                    className="chip-remove"
-                    aria-label={`移除 ${proc}`}
-                    onClick={() =>
-                      onSaveSettings({
-                        blacklist_processes: settings.blacklist_processes.filter(
-                          (x) => x !== proc
-                        ),
-                      })
-                    }
-                  >
-                    <X size={12} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <h4 className="settings-subhead">自定义屏蔽标题 / 网页关键词</h4>
-            <form className="inline-form" onSubmit={addBlacklistKeyword}>
-              <input
-                type="text"
-                className="input-sm"
-                placeholder="输入关键词，如 工资单"
-                value={newKeyword}
-                onChange={(e) => setNewKeyword(e.target.value)}
-              />
-              <button type="submit" className="btn-primary btn-xs">
-                <Plus size={13} /> 添加
-              </button>
-            </form>
-            <div className="chip-list">
-              {settings.blacklist_keywords.map((kw) => (
-                <span key={kw} className="pill-neutral">
-                  {kw}
-                  <button
-                    type="button"
-                    className="chip-remove"
-                    aria-label={`移除 ${kw}`}
-                    onClick={() =>
-                      onSaveSettings({
-                        blacklist_keywords: settings.blacklist_keywords.filter((x) => x !== kw),
-                      })
-                    }
-                  >
-                    <X size={12} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* 3. Model Setup with One-Click Provider Presets */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h3>AI 归类模型（可选）</h3>
-            <p className="muted-text">
-              点选下方常见服务商自动填好接口地址；如果选「本地 Ollama」，数据完全不出本机
-            </p>
-          </div>
-        </div>
-
-        <div className="provider-row">
-          {MODEL_PRESETS.map((p) => {
-            const active = settings.text_model_base_url === p.baseUrl;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                className={`provider-pill${active ? " is-active" : ""}`}
-                onClick={() =>
-                  onSaveSettings({
-                    text_model_base_url: p.baseUrl,
-                    text_model_name: p.model,
-                  })
-                }
-              >
-                <strong>{p.label}</strong>
-                <small>{p.note}</small>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="two-col-grid">
-          <label className="field-label">
-            接口地址（OpenAI 兼容）
-            <input
-              type="text"
-              className="input-md"
-              value={settings.text_model_base_url}
-              onChange={(e) => onSaveSettings({ text_model_base_url: e.target.value })}
-            />
-          </label>
-          <label className="field-label">
-            模型名称
-            <input
-              type="text"
-              className="input-md"
-              value={settings.text_model_name}
-              onChange={(e) => onSaveSettings({ text_model_name: e.target.value })}
-            />
-          </label>
-        </div>
-
-        <div className="vision-toggle-wrap">
-          <label className="field-label-inline">
-            <input
-              type="checkbox"
-              checked={showVision}
-              onChange={(e) => {
-                setShowVision(e.target.checked);
-                if (!e.target.checked) {
-                  onSaveSettings({ vision_model_base_url: "", vision_model_name: "" });
-                }
-              }}
-            />
-            <span>启用视觉模型兜底（仅在文字线索看不清且允许截图时调用）</span>
-          </label>
-
-          {showVision && (
-            <div className="two-col-grid" style={{ marginTop: 10 }}>
-              <label className="field-label">
-                视觉模型接口地址
-                <input
-                  type="text"
-                  className="input-md"
-                  placeholder="例如 https://open.bigmodel.cn/api/paas/v4"
-                  value={settings.vision_model_base_url}
-                  onChange={(e) => onSaveSettings({ vision_model_base_url: e.target.value })}
-                />
-              </label>
-              <label className="field-label">
-                视觉模型名称
-                <input
-                  type="text"
-                  className="input-md"
-                  placeholder="例如 glm-4.6v-flash / qwen3-vl-flash"
-                  value={settings.vision_model_name}
-                  onChange={(e) => onSaveSettings({ vision_model_name: e.target.value })}
-                />
-              </label>
-            </div>
-          )}
-        </div>
-
-        <div className="retention-row">
-          <div className="retention-head">
-            <div>
-              <strong>窗口标题明细保留时长</strong>
-              <p className="muted-text">
-                到期自动清理细粒度窗口标题，每天各计划的总时长账单永久保留
-              </p>
-            </div>
-            <div className="dg-seg-pills">
-              {RETENTION_OPTIONS.map((opt) => (
+            <div className="arc-seg">
+              {DOCK_OPTIONS.map((opt) => (
                 <button
-                  key={opt.days}
+                  key={opt.id}
                   type="button"
-                  className={`dg-seg-pill${
-                    settings.retention_days === opt.days ? " is-active" : ""
-                  }`}
-                  onClick={() => onSaveSettings({ retention_days: opt.days })}
+                  className={dockMode === opt.id ? "on" : ""}
+                  onClick={() => onSelectDockMode(opt.id)}
                 >
                   {opt.label}
                 </button>
               ))}
             </div>
           </div>
+
+          <div className="stg-row">
+            <div className="stg-row-text">
+              <strong>历史记录保留</strong>
+              <span>到期自动清理窗口细节，仅保留每日汇总</span>
+            </div>
+            <div className="arc-seg">
+              {[7, 30, 90, 365].map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  className={settings.retention_days === days ? "on" : ""}
+                  onClick={() => onSaveSettings({ retention_days: days })}
+                >
+                  {days === 365 ? "1 年" : `${days} 天`}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Group 2: Smart Recognition */}
+      <section className="stg-group">
+        <div className="stg-group-title">自动识别</div>
+        <div className="stg-box">
+          <div className="stg-row">
+            <div className="stg-row-text">
+              <strong>识别方式</strong>
+              <span>{activeRec?.hint}</span>
+            </div>
+            <div className="arc-seg">
+              {RECOGNITION_MODES.map((m) => (
+                <button
+                  key={m.value}
+                  type="button"
+                  className={settings.outbound_level === m.value ? "on" : ""}
+                  onClick={() => onSaveSettings({ outbound_level: m.value })}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {settings.outbound_level !== "local_only" && (
+            <>
+              <form
+                className="stg-sub-drawer"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  commitModel();
+                }}
+              >
+                <input
+                  type="text"
+                  className="arc-input"
+                  placeholder="兼容接口地址 (Base URL)"
+                  value={textBaseUrl}
+                  onChange={(e) => setTextBaseUrl(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="arc-input"
+                  placeholder="文本模型名称"
+                  value={textModel}
+                  onChange={(e) => setTextModel(e.target.value)}
+                />
+                <button type="submit" className="arc-btn-ghost">
+                  {savedToast ? "已保存 ✓" : "保存"}
+                </button>
+
+                {settings.outbound_level === "allow_screenshots" && (
+                  <>
+                    <input
+                      type="text"
+                      className="arc-input"
+                      placeholder="视觉接口地址（选填）"
+                      value={visionBaseUrl}
+                      onChange={(e) => setVisionBaseUrl(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="arc-input"
+                      placeholder="视觉模型名称（选填）"
+                      value={visionModel}
+                      onChange={(e) => setVisionModel(e.target.value)}
+                    />
+                    <span />
+                  </>
+                )}
+              </form>
+
+              <div className="stg-row stg-row-sub">
+                <button
+                  type="button"
+                  className="ed-fold-toggle"
+                  onClick={() => setShowOutboundAudit((v) => !v)}
+                >
+                  {showOutboundAudit ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <span>今日请求记录 ({outboundLogs.length})</span>
+                </button>
+              </div>
+
+              {showOutboundAudit && (
+                <div className="stg-audit-wrap">
+                  <OutboundLogPage logs={outboundLogs} />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </section>
+
+      {/* Group 3: Privacy & Ignored Windows */}
+      <section className="stg-group">
+        <div className="stg-group-title">隐私保护 · 命中后只计时长，不记录窗口内容</div>
+        <div className="stg-box">
+          {IGNORE_SWITCHES.map((item) => {
+            const on = isSwitchOn(item);
+            return (
+              <div key={item.id} className="stg-row">
+                <div className="stg-row-text">
+                  <strong>{item.label}</strong>
+                  <span>{item.desc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={on}
+                  className={`mac-switch${on ? " is-on" : ""}`}
+                  onClick={() => toggleSwitch(item)}
+                >
+                  <i />
+                </button>
+              </div>
+            );
+          })}
+
+          <div className="stg-row stg-row-sub">
+            <button
+              type="button"
+              className="ed-fold-toggle"
+              onClick={() => setShowMoreIgnore((v) => !v)}
+            >
+              {showMoreIgnore ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <span>
+                自定义忽略应用或关键词（{settings.blacklist_processes.length + settings.blacklist_keywords.length}）
+              </span>
+            </button>
+          </div>
+
+          {showMoreIgnore && (
+            <div className="stg-ignore-drawer">
+              <div className="stg-tag-list">
+                {settings.blacklist_processes.map((p) => (
+                  <span key={`p-${p}`} className="stg-tag-chip">
+                    {p}
+                    <button
+                      type="button"
+                      aria-label={`移除 ${p}`}
+                      onClick={() =>
+                        onSaveSettings({
+                          blacklist_processes: settings.blacklist_processes.filter((x) => x !== p),
+                        })
+                      }
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+                {settings.blacklist_keywords.map((k) => (
+                  <span key={`k-${k}`} className="stg-tag-chip">
+                    {k}
+                    <button
+                      type="button"
+                      aria-label={`移除 ${k}`}
+                      onClick={() =>
+                        onSaveSettings({
+                          blacklist_keywords: settings.blacklist_keywords.filter((x) => x !== k),
+                        })
+                      }
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <form
+                className="stg-add-rule"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const val = newRule.trim();
+                  if (!val) return;
+                  if (val.toLowerCase().endsWith(".exe")) {
+                    onSaveSettings({
+                      blacklist_processes: Array.from(
+                        new Set([...settings.blacklist_processes, val])
+                      ),
+                    });
+                  } else {
+                    onSaveSettings({
+                      blacklist_keywords: Array.from(
+                        new Set([...settings.blacklist_keywords, val])
+                      ),
+                    });
+                  }
+                  setNewRule("");
+                }}
+              >
+                <input
+                  type="text"
+                  className="arc-input"
+                  placeholder="输入进程名或窗口标题关键词，回车添加"
+                  value={newRule}
+                  onChange={(e) => setNewRule(e.target.value)}
+                />
+                <button type="submit" className="arc-btn-ghost">
+                  <Plus size={14} />
+                </button>
+              </form>
+            </div>
+          )}
         </div>
       </section>
     </div>

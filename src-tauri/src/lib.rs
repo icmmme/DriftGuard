@@ -247,12 +247,6 @@ struct SavedWidgetPos {
     y: i32,
 }
 
-fn load_widget_pos(path: &Path) -> Option<SavedWidgetPos> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<SavedWidgetPos>(&raw).ok())
-}
-
 fn save_widget_pos(path: &Path, pos: SavedWidgetPos) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -701,23 +695,13 @@ fn position_widget_for_mode(win: &WebviewWindow, mode: &str, width: f64, height:
     let logical_screen_h = screen_h / scale;
 
     match mode {
-        "edge_dock" => {
-            let ear_w = 16.0;
-            let ear_h = 96.0;
-            let _ = win.set_size(LogicalSize::new(ear_w, ear_h));
+        "free" => {
+            let orb_w = if width > 0.0 { width } else { 220.0 };
+            let orb_h = if height > 0.0 { height } else { 124.0 };
+            let _ = win.set_size(LogicalSize::new(orb_w, orb_h));
             let _ = win.set_position(LogicalPosition::new(
-                (logical_screen_w - ear_w).max(0.0),
-                ((logical_screen_h - ear_h) * 0.42).max(40.0),
-            ));
-            let _ = win.show();
-        }
-        "top_island" => {
-            let pill_w = 250.0;
-            let pill_h = 42.0;
-            let _ = win.set_size(LogicalSize::new(pill_w, pill_h));
-            let _ = win.set_position(LogicalPosition::new(
-                ((logical_screen_w - pill_w) / 2.0).max(0.0),
-                6.0,
+                (logical_screen_w - orb_w - 24.0).max(16.0),
+                (logical_screen_h - orb_h - 68.0).max(16.0),
             ));
             let _ = win.show();
         }
@@ -725,11 +709,13 @@ fn position_widget_for_mode(win: &WebviewWindow, mode: &str, width: f64, height:
             let _ = win.hide();
         }
         _ => {
-            // Default `free`: bottom-right desktop desk corner
-            let _ = win.set_size(LogicalSize::new(width, height));
+            // Default `top_island`: fixed transparent canvas so CSS spring morphs never flicker OS window size.
+            let canvas_w = 360.0;
+            let canvas_h = 124.0;
+            let _ = win.set_size(LogicalSize::new(canvas_w, canvas_h));
             let _ = win.set_position(LogicalPosition::new(
-                (logical_screen_w - width - 24.0).max(16.0),
-                (logical_screen_h - height - 68.0).max(16.0),
+                ((logical_screen_w - canvas_w) / 2.0).max(0.0),
+                4.0,
             ));
             let _ = win.show();
         }
@@ -786,9 +772,9 @@ fn ensure_main_panel(app: &AppHandle) -> Result<(), String> {
         "main",
         WebviewUrl::App("index.html?window=main".into()),
     )
-    .title("DriftGuard — 做过的事，连成一天。")
-    .inner_size(1120.0, 760.0)
-    .min_inner_size(780.0, 560.0)
+    .title("Koma — 每一帧专注，连成一天。")
+    .inner_size(1140.0, 760.0)
+    .min_inner_size(840.0, 580.0)
     .center()
     .build()
     .map_err(|e| format!("create main panel failed: {e}"))?;
@@ -1128,7 +1114,7 @@ pub fn run() {
         settings: Mutex::new(settings),
         user_wants_visible: Arc::clone(&user_wants_visible),
         hidden_by_fullscreen: Arc::clone(&hidden_by_fullscreen),
-        dock_mode: Mutex::new("free".to_string()),
+        dock_mode: Mutex::new("top_island".to_string()),
     };
 
     let res = tauri::Builder::default()
@@ -1137,17 +1123,9 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // Restore user's last dragged position (or default to bottom-right on first launch)
+            // Default to `top_island` fixed canvas on launch (CSS spring morphs inside without OS resize flicker)
             if let Some(win) = app.get_webview_window("widget") {
-                if let Some(saved) =
-                    load_widget_pos(&pos_path).filter(|p| is_valid_widget_pos(&win, p.x, p.y))
-                {
-                    let _ = win.set_size(LogicalSize::new(354.0, 266.0));
-                    let _ = win.set_position(PhysicalPosition::new(saved.x, saved.y));
-                    let _ = win.show();
-                } else {
-                    position_widget_for_mode(&win, "free", 354.0, 266.0);
-                }
+                position_widget_for_mode(&win, "top_island", 360.0, 124.0);
 
                 // Persist any user drag immediately when in free-floating mode
                 let move_handle = handle.clone();
@@ -1180,25 +1158,20 @@ pub fn run() {
             let i_toggle =
                 MenuItem::with_id(app, "toggle", "显示 / 隐藏浮窗 (Alt+D)", true, None::<&str>)?;
             let i_main = MenuItem::with_id(app, "open_main", "打开主面板", true, None::<&str>)?;
-            let i_free =
-                MenuItem::with_id(app, "dock_free", "停靠：桌面自由摆件", true, None::<&str>)?;
-            let i_edge =
-                MenuItem::with_id(app, "dock_edge", "停靠：右侧磁吸贴边", true, None::<&str>)?;
-            let i_top = MenuItem::with_id(app, "dock_top", "停靠：顶部灵动岛", true, None::<&str>)?;
+            let i_top = MenuItem::with_id(app, "dock_top", "浮窗：顶部灵动岛", true, None::<&str>)?;
+            let i_free = MenuItem::with_id(app, "dock_free", "浮窗：桌面小块", true, None::<&str>)?;
             let i_hotkey =
-                MenuItem::with_id(app, "dock_hotkey", "停靠：仅热键呼出", true, None::<&str>)?;
-            let i_quit = MenuItem::with_id(app, "quit", "退出 DriftGuard", true, None::<&str>)?;
+                MenuItem::with_id(app, "dock_hotkey", "浮窗：仅快捷键呼出", true, None::<&str>)?;
+            let i_quit = MenuItem::with_id(app, "quit", "退出 Koma", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,
-                &[
-                    &i_toggle, &i_main, &i_free, &i_edge, &i_top, &i_hotkey, &i_quit,
-                ],
+                &[&i_toggle, &i_main, &i_top, &i_free, &i_hotkey, &i_quit],
             )?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("DriftGuard — 做过的事，连成一天。")
+                .tooltip("Koma — 每一帧专注，连成一天。")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "toggle" => toggle_widget_visibility(app_handle),
                     "open_main" => {
@@ -1209,12 +1182,11 @@ pub fn run() {
                             }
                         });
                     }
-                    "dock_free" | "dock_edge" | "dock_top" | "dock_hotkey" => {
+                    "dock_free" | "dock_top" | "dock_hotkey" => {
                         let mode = match event.id.as_ref() {
-                            "dock_edge" => "edge_dock",
-                            "dock_top" => "top_island",
+                            "dock_free" => "free",
                             "dock_hotkey" => "hotkey_only",
-                            _ => "free",
+                            _ => "top_island",
                         };
                         let st = app_handle.state::<DesktopState>();
                         if let Ok(mut g) = st.dock_mode.lock() {
@@ -1225,7 +1197,12 @@ pub fn run() {
                         st.hidden_by_fullscreen.store(false, Ordering::SeqCst);
                         if let Some(w) = app_handle.get_webview_window("widget") {
                             let _ = w.unminimize();
-                            position_widget_for_mode(&w, mode, 354.0, 266.0);
+                            let (bw, bh) = if mode == "free" {
+                                (220.0, 124.0)
+                            } else {
+                                (360.0, 124.0)
+                            };
+                            position_widget_for_mode(&w, mode, bw, bh);
                         }
                     }
                     "quit" => app_handle.exit(0),

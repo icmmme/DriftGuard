@@ -1,4 +1,328 @@
 /* ============================================================================
+ * Koma Pure-Glance Desktop Widget (Top Dynamic Island & Draggable Global Orb)
+ * ============================================================================ */
+
+.koma-widget-canvas {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  justify-content: center;
+  padding: 6px 8px 14px;
+  background: transparent;
+}
+
+.koma-widget-canvas.is-top_island {
+  align-items: flex-start;
+}
+
+.koma-widget-canvas.is-free {
+  align-items: center;
+  cursor: grab;
+}
+
+.koma-widget-canvas.is-free:active {
+  cursor: grabbing;
+}
+
+.koma-island {
+  --ki-bg: #08090d;
+  --ki-border: rgba(255, 255, 255, 0.14);
+  --ki-ink: #f8fafc;
+  --ki-muted: rgba(248, 250, 252, 0.58);
+  --ki-accent: #7dd3fc;
+  --ki-accent-2: #34d399;
+  --ki-track: rgba(255, 255, 255, 0.12);
+  --ki-spring: cubic-bezier(0.32, 1.32, 0.52, 1);
+
+  width: 216px;
+  height: 36px;
+  border-radius: 18px;
+  background: var(--ki-bg);
+  border: 1px solid var(--ki-border);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 14px 32px -6px rgba(0, 0, 0, 0.55);
+  color: var(--ki-ink);
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+  transform: translateZ(0);
+  will-change: width, height, border-radius, transform;
+  transition:
+    width 420ms var(--ki-spring),
+    height 400ms var(--ki-spring),
+    border-radius 400ms var(--ki-spring),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.koma-island:hover:not(.is-open) {
+  width: 228px;
+  transform: translateY(1px) translateZ(0);
+}
+
+.koma-island.is-open {
+  width: 332px;
+  height: 102px;
+  border-radius: 22px;
+}
+
+.koma-island-mini {
+  position: absolute;
+  inset: 0;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  opacity: 1;
+  transition: opacity 120ms ease;
+}
+
+.koma-island.is-open .koma-island-mini {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.koma-island-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.koma-island-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.koma-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ki-accent);
+  box-shadow: 0 0 10px rgba(125, 211, 252, 0.7);
+  flex-shrink: 0;
+  position: relative;
+}
+
+.koma-live-dot::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 999px;
+  border: 1px solid rgba(125, 211, 252, 0.55);
+  animation: komaSonar 2.4s ease-out infinite;
+}
+
+@keyframes komaSonar {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.koma-eq {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 12px;
+}
+
+.koma-eq i {
+  width: 2px;
+  border-radius: 99px;
+  background: var(--ki-accent);
+  display: block;
+  animation: komaEq 1.05s ease-in-out infinite alternate;
+}
+
+.koma-eq i:nth-child(1) {
+  height: 5px;
+  animation-delay: 0s;
+}
+.koma-eq i:nth-child(2) {
+  height: 11px;
+  animation-delay: 0.2s;
+}
+.koma-eq i:nth-child(3) {
+  height: 7px;
+  animation-delay: 0.4s;
+}
+
+@keyframes komaEq {
+  from {
+    transform: scaleY(0.45);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+.koma-island-label {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.koma-island-time {
+  font-weight: 600;
+  color: var(--ki-accent);
+  font-size: 12px;
+}
+
+.koma-island-full {
+  position: absolute;
+  inset: 0;
+  padding: 13px 17px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  opacity: 0;
+  transform: scale(0.96);
+  pointer-events: none;
+  transition: opacity 110ms ease;
+}
+
+.koma-island.is-open .koma-island-full {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+  transition:
+    opacity 200ms ease 110ms,
+    transform 300ms var(--ki-spring) 90ms;
+}
+
+.koma-island-full-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.koma-island-full-label {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.koma-island-full-mid {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.koma-island-big {
+  font-family: "Georgia", "Times New Roman", "Noto Serif SC", serif;
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.koma-island-big small {
+  font-size: 11.5px;
+  color: var(--ki-accent);
+  margin-left: 3px;
+}
+
+.koma-island-meta {
+  font-size: 11.5px;
+  color: var(--ki-muted);
+}
+
+.koma-orb {
+  --ki-bg: rgba(255, 255, 255, 0.86);
+  --ki-border: rgba(15, 23, 42, 0.1);
+  --ki-ink: #111827;
+  --ki-muted: #6b7280;
+  --ki-accent: #4f46e5;
+  --ki-accent-2: #10b981;
+  --ki-track: rgba(15, 23, 42, 0.08);
+
+  width: 196px;
+  padding: 13px 15px 12px;
+  border-radius: 20px;
+  background: var(--ki-bg);
+  backdrop-filter: blur(22px) saturate(155%);
+  -webkit-backdrop-filter: blur(22px) saturate(155%);
+  border: 1px solid var(--ki-border);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.72),
+    0 18px 40px -10px rgba(15, 23, 42, 0.24);
+  color: var(--ki-ink);
+  user-select: none;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.koma-orb-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ki-muted);
+}
+
+.koma-orb-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.koma-orb-mid {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.koma-orb-mins {
+  font-family: "Georgia", "Times New Roman", "Noto Serif SC", serif;
+  font-size: 27px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.koma-orb-total {
+  font-size: 11px;
+  color: var(--ki-muted);
+}
+
+.koma-spectrum {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--ki-track);
+  display: flex;
+  gap: 3px;
+  overflow: hidden;
+}
+
+.koma-spectrum i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.koma-spectrum i.is-p0 {
+  background: var(--ki-accent);
+}
+
+.koma-spectrum i.is-p1 {
+  background: var(--ki-accent-2);
+}
+
+.koma-spectrum i.is-routine {
+  background: var(--ki-muted);
+  opacity: 0.35;
+}
+
+/* ============================================================================
  * DriftGuard Widget Lab — 6 Radically Different Aesthetic Worlds
  * ============================================================================ */
 

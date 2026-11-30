@@ -1,18 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, ChevronDown, ChevronRight, Shield } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { CorrectionChips } from "../components/ledger/CorrectionChips";
-import { DayDial } from "../components/ledger/DayDial";
-import { DayTimeline } from "../components/ledger/DayTimeline";
 import { FocusHeatmap } from "../components/ledger/FocusHeatmap";
-import { LedgerReceipt } from "../components/ledger/LedgerReceipt";
 import {
   blockLabel,
-  blockStatus,
   blockTone,
   minutes,
   planToneByIndex,
   routineLabel,
-  statusLabel,
   type Tone,
 } from "../components/ledger/tone";
 import type {
@@ -32,8 +27,9 @@ interface TodayOverviewProps {
   activities: ActivityBreakdownItemDto[];
   heatmap: HeatmapDayDto[];
   outboundLogs: OutboundLogDto[];
+  filterPlanId: string | null;
+  onClearFilter: () => void;
   onCorrectBlock: (blockKey: string | string[], planId: string) => void;
-  onOpenOutbound: () => void;
 }
 
 type DetailTab = "activities" | "timeline";
@@ -46,10 +42,18 @@ function activityTone(item: ActivityBreakdownItemDto, plans: PlanDto[]): Tone {
 }
 
 function activityBadgeLabel(item: ActivityBreakdownItemDto, plans: PlanDto[]): string {
-  if (item.is_unidentified || item.plan_id === "unidentified") return "待归类";
+  if (item.is_unidentified || item.plan_id === "unidentified") return "其他窗口";
   if (item.plan_id === "blacklisted") return "仅计时";
   const found = plans.find((p) => p.id === item.plan_id);
   return found ? found.name : routineLabel(item.plan_name);
+}
+
+function formatEditorialDate(iso: string): string {
+  const d = new Date(`${iso}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return iso;
+  const weekday = d.toLocaleDateString("en-US", { weekday: "long" });
+  const monthDay = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  return `${weekday} · ${monthDay}`;
 }
 
 export function TodayOverview({
@@ -59,370 +63,281 @@ export function TodayOverview({
   activities,
   heatmap,
   outboundLogs,
+  filterPlanId,
+  onClearFilter,
   onCorrectBlock,
-  onOpenOutbound,
 }: TodayOverviewProps) {
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [unknownOpen, setUnknownOpen] = useState(false);
   const [detailTab, setDetailTab] = useState<DetailTab>("activities");
+  const [dialMode, setDialMode] = useState<"focus" | "total">("focus");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [classifyingActId, setClassifyingActId] = useState<string | null>(null);
+  const [showHeatmap, setShowHeatmap] = useState(false);
   const selectedRow = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (detailTab === "timeline" && selectedKey) {
       selectedRow.current?.scrollIntoView({ block: "nearest" });
     }
   }, [detailTab, selectedKey]);
 
-  const orderedBlocks = [...blocks].sort((a, b) => b.end_utc_ms - a.end_utc_ms);
-  const sortedActivities = [...activities].sort((a, b) => b.duration_ms - a.duration_ms);
-  const unknownBlocks = blocks.filter((b) => blockTone(b, plans) === "unknown");
-  const longestBlockMs = blocks.reduce((max, b) => Math.max(max, b.duration_ms), 0);
-  const totalOutboundTokens = outboundLogs.reduce((acc, log) => acc + log.tokens, 0);
-  const maxActMs = Math.max(1, sortedActivities[0]?.duration_ms ?? 1);
+  const total = formatDurationZh(summary.total_ms);
+  const planTotalMs = plans.reduce((acc, p) => acc + p.today_ms, 0);
+  const focused = formatDurationZh(planTotalMs);
+  const focusPct = summary.total_ms > 0 ? Math.round((planTotalMs / summary.total_ms) * 100) : 0;
+
+  const filteredActivities = [...activities]
+    .filter((item) => {
+      if (!filterPlanId) return true;
+      if (filterPlanId === "__routine__") {
+        return !plans.some((p) => p.id === item.plan_id);
+      }
+      return item.plan_id === filterPlanId;
+    })
+    .sort((a, b) => b.duration_ms - a.duration_ms);
+
+  const orderedBlocks = [...blocks]
+    .filter((b) => {
+      if (!filterPlanId) return true;
+      const primary = b.attributions[0]?.plan_id ?? "";
+      if (filterPlanId === "__routine__") {
+        return !plans.some((p) => p.id === primary);
+      }
+      return primary === filterPlanId;
+    })
+    .sort((a, b) => b.end_utc_ms - a.end_utc_ms);
+
+  const flowBlocks = [...blocks].filter((b) => !b.is_idle && b.duration_ms > 0);
+  const activeFilterName =
+    filterPlanId === "__routine__"
+      ? "日常活动"
+      : plans.find((p) => p.id === filterPlanId)?.name ?? null;
 
   return (
-    <div className="today-shell">
-      {/* Top Row: 24h Day Dial (Left) + Receipt & Outbound Sidebar (Right) */}
-      <div className="today-top-grid">
-        <section className="card today-dial-card">
-          <div className="today-card-head">
-            <div>
-              <div className="today-hero-title">
-                <h1>今天</h1>
-                <time className="tabular-nums">{summary.date}</time>
-                {summary.tentative_ms > 0 && (
-                  <span className="dg-soft-badge is-tentative tabular-nums">
-                    含 {minutes(summary.tentative_ms)} 分暂定
-                  </span>
-                )}
-              </div>
-              <p className="muted-text">写代码、查资料、改简历。散落在窗口里的片段，汇成一条时间线。</p>
+    <div className="ed-page-stack">
+      <header className="ed-header">
+        <div>
+          <div className="ed-kicker">{formatEditorialDate(summary.date)}</div>
+          <h2 className="ed-title">Today’s Ledger</h2>
+          <div className="ed-metrics">
+            <div className="ed-metric">
+              <strong className="tabular-nums">{total.text}</strong>
+              <span>Total</span>
+            </div>
+            <div className="ed-metric">
+              <strong className="tabular-nums">{focused.text}</strong>
+              <span>Focused</span>
+            </div>
+            <div className="ed-metric">
+              <strong>{outboundLogs.length === 0 ? "Local" : `${outboundLogs.length} 次`}</strong>
+              <span>Privacy</span>
             </div>
           </div>
+        </div>
 
-          <div className="today-dial-stage">
-            <DayDial
-              size="large"
-              blocks={blocks}
-              plans={plans}
-              totalMs={summary.total_ms}
-              dateLabel={summary.date}
-              selectedKey={selectedKey}
-              onSelect={(k) => {
-                setSelectedKey(k);
-                if (k) setDetailTab("timeline");
-              }}
-            />
+        <button
+          type="button"
+          className="arc-dial-card"
+          title="点击切换表盘指标"
+          onClick={() => setDialMode((m) => (m === "focus" ? "total" : "focus"))}
+        >
+          <span className="arc-knob">
+            <strong className="tabular-nums">
+              {dialMode === "focus" ? `${focusPct}%` : `${(summary.total_ms / 3_600_000).toFixed(1)}h`}
+            </strong>
+            <small>{dialMode === "focus" ? "FOCUS" : "TOTAL"}</small>
+          </span>
+        </button>
+      </header>
 
-            <div className="today-dial-stats">
-              <div className="dial-stat">
-                <span>有效使用</span>
-                <strong className="tabular-nums">{formatDurationZh(summary.total_ms).text}</strong>
-              </div>
-              <div className="dial-stat">
-                <span>最长连续</span>
-                <strong className="tabular-nums">{minutes(longestBlockMs)} 分</strong>
-              </div>
-              <div className="dial-stat">
-                <span>离开留白</span>
-                <strong className="tabular-nums">{minutes(summary.possible_idle_ms)} 分</strong>
-              </div>
-            </div>
-          </div>
-
-          <div className="today-dial-rail-wrap">
-            <DayTimeline
-              size="large"
-              blocks={blocks}
-              plans={plans}
-              selectedKey={selectedKey}
-              onSelect={(k) => {
-                setSelectedKey(k);
-                if (k) setDetailTab("timeline");
-              }}
-            />
-          </div>
-        </section>
-
-        <aside className="today-sidebar">
-          <section className="card">
-            <div className="today-card-head">
-              <h2>今日对账</h2>
-            </div>
-
-            <LedgerReceipt
-              summary={summary}
-              plans={plans}
-              density="comfortable"
-              unknownOpen={unknownOpen}
-              onToggleUnknown={() => setUnknownOpen((v) => !v)}
-              unknownSlot={
-                unknownOpen && unknownBlocks.length > 0 ? (
-                  <div className="dg-drawer dg-drawer-anim">
-                    {unknownBlocks.map((ub) => (
-                      <div key={ub.block_key} className="dg-unknown-item">
-                        <div className="dg-drawer-head">
-                          <span>
-                            <strong className="tabular-nums">
-                              {formatLocalTime(ub.start_utc_ms)}–{formatLocalTime(ub.end_utc_ms)}
-                            </strong>
-                            {" · "}
-                            {minutes(ub.duration_ms)} 分
-                          </span>
-                        </div>
-                        <p className="dg-evidence">
-                          {ub.attributions[0]?.evidence ?? "待归类片段"}
-                        </p>
-                        <CorrectionChips
-                          block={ub}
-                          plans={plans}
-                          onPick={(planId) => {
-                            onCorrectBlock(ub.block_key, planId);
-                            setUnknownOpen(false);
-                          }}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                ) : null
-              }
-            />
-          </section>
-
-          <section className="card today-outbound-card">
-            <div className="today-card-head">
-              <h2>今天发出了什么</h2>
-              <button type="button" className="btn-ghost btn-xs" onClick={onOpenOutbound}>
-                查看回执 <ArrowUpRight size={13} />
-              </button>
-            </div>
-
-            {outboundLogs.length === 0 ? (
-              <p className="muted-text">今日纯本地运行，未向外部发送任何记录。</p>
-            ) : (
-              <div className="today-outbound-summary">
-                <div className="today-outbound-stat tabular-nums">
-                  <span>{outboundLogs.length} 次纯文字 · 0 张截图</span>
-                  <span>·</span>
-                  <strong>{totalOutboundTokens.toLocaleString()} tokens</strong>
-                </div>
-                <ul className="today-outbound-mini">
-                  {outboundLogs.slice(0, 2).map((log) => (
-                    <li key={log.id}>
-                      <time className="dg-mono">{formatLocalTime(log.utc_ms)}</time>
-                      <span>{log.result_summary}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </section>
-        </aside>
+      {/* Proportional Flow Bar with Hourly Ruler */}
+      <div className="ed-flow-wrap">
+        <div className="ed-flow-bar">
+          {flowBlocks.length === 0 ? (
+            <i className="tone-routine" style={{ flex: 1, opacity: 0.25 }} />
+          ) : (
+            flowBlocks.map((b) => {
+              const tone = blockTone(b, plans);
+              return (
+                <i
+                  key={b.block_key}
+                  className={`ed-flow-seg tone-${tone}`}
+                  style={{ flex: Math.max(1, b.duration_ms) }}
+                  title={`${formatLocalTime(b.start_utc_ms)}–${formatLocalTime(b.end_utc_ms)} · ${blockLabel(b, plans, false)} (${minutes(b.duration_ms)}m)`}
+                  onClick={() => {
+                    setSelectedKey(b.block_key);
+                    setDetailTab("timeline");
+                  }}
+                />
+              );
+            })
+          )}
+        </div>
+        <div className="ed-ruler">
+          <span>09:00</span>
+          <span>12:00</span>
+          <span>15:00</span>
+          <span>18:00</span>
+        </div>
       </div>
 
-      {/* Middle Row: 12-Week Focus Heatmap */}
-      <FocusHeatmap days={heatmap} plans={plans} todayIso={summary.date} />
-
-      {/* Bottom Row: Detailed Activities vs Chronological Timeline */}
-      <section className="card">
-        <div className="today-card-head">
-          <div>
-            <h2>今日时间去向</h2>
-            <p className="muted-text">
-              {detailTab === "activities"
-                ? "按具体应用与项目/网页聚合，看清每一段时间花在了什么事上"
-                : "按时间先后排列，展开可查看穿插切屏与归属依据"}
-            </p>
+      {/* Activity List */}
+      <section>
+        <div className="ed-list-head">
+          <div className="ed-list-head-left">
+            <span>{activeFilterName ? `Activity · ${activeFilterName}` : "Activity"}</span>
+            {activeFilterName && (
+              <button type="button" className="ed-clear-filter" onClick={onClearFilter}>
+                显示全部
+              </button>
+            )}
           </div>
-
-          <div className="dg-seg-pills" role="tablist" aria-label="明细视图切换">
+          <div className="arc-seg" role="tablist" aria-label="记录视图">
             <button
               type="button"
               role="tab"
               aria-selected={detailTab === "activities"}
-              className={`dg-seg-pill${detailTab === "activities" ? " is-active" : ""}`}
+              className={detailTab === "activities" ? "on" : ""}
               onClick={() => setDetailTab("activities")}
             >
-              具体事务
+              By App
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={detailTab === "timeline"}
-              className={`dg-seg-pill${detailTab === "timeline" ? " is-active" : ""}`}
+              className={detailTab === "timeline" ? "on" : ""}
               onClick={() => setDetailTab("timeline")}
             >
-              按时间顺序（{orderedBlocks.length}）
+              Timeline
             </button>
           </div>
         </div>
 
         {detailTab === "activities" ? (
-          <div className="activity-list">
-            {sortedActivities.map((item) => {
-              const tone = activityTone(item, plans);
-              const badge = activityBadgeLabel(item, plans);
-              const pct = Math.max(4, Math.round((item.duration_ms / maxActMs) * 100));
-              const keys = new Set(item.block_keys ?? [item.block_key]);
-              const linked = blocks.filter(b => keys.has(b.block_key) && !b.is_blacklisted && !b.is_idle);
-              const wholeBlocks = linked.length === keys.size &&
-                linked.reduce((sum, b) => sum + b.duration_ms, 0) === item.duration_ms;
-              const linkedBlock = linked[0];
-              const isClassifying = classifyingActId === item.id;
+          <div className="ed-rows">
+            {filteredActivities.length === 0 ? (
+              <div className="ed-empty">暂无匹配的电脑活动记录，使用电脑几秒后会自动出现。</div>
+            ) : (
+              filteredActivities.map((item) => {
+                const tone = activityTone(item, plans);
+                const badge = activityBadgeLabel(item, plans);
+                const keys = new Set(item.block_keys ?? [item.block_key]);
+                const linked = blocks.filter(
+                  (b) => keys.has(b.block_key) && !b.is_blacklisted && !b.is_idle
+                );
+                const wholeBlocks =
+                  linked.length === keys.size &&
+                  linked.reduce((sum, b) => sum + b.duration_ms, 0) === item.duration_ms;
+                const linkedBlock = linked[0];
+                const isClassifying = classifyingActId === item.id;
+                const dur = formatDurationZh(item.duration_ms);
 
-              return (
-                <div key={item.id} className="activity-row">
-                  <div className="activity-main">
-                    <div className="activity-left">
-                      <i className={`dg-swatch tone-${tone}`} />
-                      <div className="activity-text">
-                        <div className="activity-title-line">
-                          <span className="activity-app">{item.app}</span>
-                          <span className="activity-sep">·</span>
-                          <span className="activity-detail">{item.detail}</span>
-                        </div>
-                        <div className="activity-bar-track">
-                          <div
-                            className={`activity-bar-fill tone-${tone}`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
+                return (
+                  <div key={item.id} className="ed-row-group">
+                    <div className="ed-row">
+                      <span className={`ed-dot tone-${tone}`} />
+                      <span className="ed-row-app">
+                        {item.app}
+                        {item.detail ? <small> · {item.detail}</small> : null}
+                      </span>
+                      <span className="ed-row-tag">{badge}</span>
+                      <div className="ed-row-right">
+                        {linkedBlock && plans.length > 0 && (
+                          <button
+                            type="button"
+                            className="arc-fix-btn"
+                            onClick={() => setClassifyingActId(isClassifying ? null : item.id)}
+                          >
+                            {isClassifying ? "收起" : "归类"}
+                          </button>
+                        )}
+                        <span>{dur.text}</span>
                       </div>
                     </div>
 
-                    <div className="activity-right">
-                      {item.is_unidentified && linkedBlock ? (
-                        <button
-                          type="button"
-                          className="dg-chip"
-                          onClick={() =>
-                            setClassifyingActId(isClassifying ? null : item.id)
-                          }
-                        >
-                          <i className="dg-swatch tone-unknown" />
-                          一键归类
-                        </button>
-                      ) : (
-                        <span className="activity-plan-pill">{badge}</span>
-                      )}
-                      <strong className="activity-dur tabular-nums">
-                        {minutes(item.duration_ms)} 分
-                      </strong>
-                    </div>
+                    {isClassifying && linkedBlock && (
+                      <div className="ed-inline-fix">
+                        {wholeBlocks ? (
+                          <>
+                            <span className="muted-text">
+                              将 {linked.length} 段（{dur.text}）归入：
+                            </span>
+                            <CorrectionChips
+                              block={linkedBlock}
+                              plans={plans}
+                              onPick={(planId) => {
+                                onCorrectBlock([...keys], planId);
+                                setClassifyingActId(null);
+                              }}
+                            />
+                          </>
+                        ) : (
+                          <>
+                            <span className="muted-text">该事务与其他活动共用时段，查看整段：</span>
+                            {linked.map((b) => (
+                              <button
+                                key={b.block_key}
+                                type="button"
+                                className="dg-chip"
+                                onClick={() => {
+                                  setDetailTab("timeline");
+                                  setSelectedKey(b.block_key);
+                                  setClassifyingActId(null);
+                                }}
+                              >
+                                {formatLocalTime(b.start_utc_ms)}–{formatLocalTime(b.end_utc_ms)} ·{" "}
+                                {formatDurationZh(b.duration_ms).text}
+                              </button>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
-
-                  {isClassifying && linkedBlock && (
-                    <div className="activity-inline-fix dg-drawer-anim">
-                      {wholeBlocks ? <>
-                        <span className="muted-text">将 {linked.length} 段共 {formatDurationZh(item.duration_ms).text} 归入</span>
-                        <CorrectionChips block={linkedBlock} plans={plans} onPick={planId => {
-                          onCorrectBlock([...keys], planId);
-                          setClassifyingActId(null);
-                        }} />
-                      </> : <>
-                        <span className="muted-text">该事务与其他活动共用时间段，选择要查看的整段</span>
-                        {linked.map(b => <button type="button" className="dg-chip" key={b.block_key}
-                          onClick={() => {setDetailTab("timeline"); setSelectedKey(b.block_key); setClassifyingActId(null);}}>
-                          {formatLocalTime(b.start_utc_ms)}–{formatLocalTime(b.end_utc_ms)} · {formatDurationZh(b.duration_ms).text}
-                        </button>)}
-                      </>}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         ) : (
-          <div className="today-block-list">
+          <div className="ed-rows">
             {orderedBlocks.map((b) => {
-              const isOpen = selectedKey === b.block_key;
               const tone = blockTone(b, plans);
-              const status = blockStatus(b);
-              const label = blockLabel(b, plans, false);
+              const isSelected = selectedKey === b.block_key;
               const primary = b.attributions[0];
-
+              const dur = formatDurationZh(b.duration_ms);
               return (
                 <div
                   key={b.block_key}
-                  ref={isOpen ? selectedRow : undefined}
-                  className={`today-block${isOpen ? " is-open" : ""}${
-                    b.is_blacklisted ? " is-private" : ""
-                  }`}
+                  ref={isSelected ? selectedRow : undefined}
+                  className="ed-row-group"
                 >
-                  <button
-                    type="button"
-                    className="today-block-trigger"
-                    aria-expanded={isOpen}
-                    onClick={() => setSelectedKey(isOpen ? null : b.block_key)}
+                  <div
+                    className={`ed-row${isSelected ? " is-selected" : ""}`}
+                    onClick={() => setSelectedKey(isSelected ? null : b.block_key)}
                   >
-                    <i className={`dg-swatch tone-${tone}`} />
-                    <time className="today-block-time dg-mono">
-                      {formatLocalTime(b.start_utc_ms)}–{formatLocalTime(b.end_utc_ms)}
-                    </time>
-                    <span className="today-block-label">
-                      <strong>{label}</strong>
-                      {b.interleave_summary.length > 0 && (
-                        <span className="today-block-interleave">
-                          含穿插 {b.interleave_summary[0].switch_count} 次
-                        </span>
-                      )}
+                    <span className={`ed-dot tone-${tone}`} />
+                    <span className="ed-row-app">
+                      <span className="tabular-nums">
+                        {formatLocalTime(b.start_utc_ms)}–{formatLocalTime(b.end_utc_ms)}
+                      </span>
+                      {primary?.evidence ? <small> · {primary.evidence}</small> : null}
                     </span>
-                    <span className={`today-block-status is-${status}`}>
-                      {statusLabel(status)}
+                    <span className="ed-row-tag">
+                      {blockLabel(b, plans, false)}
+                      {primary ? ` · ${sourceLabel(primary.source)}` : ""}
                     </span>
-                    <span className="today-block-dur tabular-nums">
-                      {minutes(b.duration_ms)} 分
-                    </span>
-                    <span className="today-block-chev">
-                      {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                    </span>
-                  </button>
-
-                  {isOpen && (
-                    <div className="today-block-body dg-drawer-anim">
-                      {b.is_blacklisted ? (
-                        <p className="dg-evidence dg-evidence-row">
-                          <Shield size={13} /> 黑名单隐私边界：只记录起止与时长，未读取标题或内容。
-                        </p>
-                      ) : (
-                        <>
-                          <div className="today-block-meta">
-                            {primary && (
-                              <span className="source-chip">
-                                {sourceLabel(primary.source)} ·{" "}
-                                {Math.round(primary.confidence * 100)}%
-                              </span>
-                            )}
-                            <span className="source-chip tabular-nums">
-                              合并 {b.segment_count} 个片段
-                            </span>
-                          </div>
-                          {b.attributions.map((attr, idx) => (
-                            <p key={idx} className="dg-evidence">
-                              <strong>{attr.plan_name}</strong>：{attr.evidence}
-                            </p>
-                          ))}
-                          {b.interleave_summary.length > 0 && (
-                            <p className="dg-evidence">
-                              穿插明细：
-                              {b.interleave_summary
-                                .map(
-                                  (t) =>
-                                    `${t.label} ${minutes(t.duration_ms)} 分（${t.switch_count} 次切换）`
-                                )
-                                .join("、")}
-                            </p>
-                          )}
-                          <div className="today-block-correct">
-                            <span className="muted-text">修正归属</span>
-                            <CorrectionChips
-                              block={b}
-                              plans={plans}
-                              onPick={(planId) => onCorrectBlock(b.block_key, planId)}
-                            />
-                          </div>
-                        </>
-                      )}
+                    <div className="ed-row-right">
+                      <span>{dur.text}</span>
+                    </div>
+                  </div>
+                  {isSelected && !b.is_idle && !b.is_blacklisted && plans.length > 0 && (
+                    <div className="ed-inline-fix">
+                      <span className="muted-text">改归入：</span>
+                      <CorrectionChips
+                        block={b}
+                        plans={plans}
+                        onPick={(planId) => onCorrectBlock(b.block_key, planId)}
+                      />
                     </div>
                   )}
                 </div>
@@ -431,6 +346,24 @@ export function TodayOverview({
           </div>
         )}
       </section>
+
+      {/* Collapsible 24-Week Focus Heatmap (Progressive Disclosure) */}
+      <div className="ed-heatmap-fold">
+        <button
+          type="button"
+          className="ed-fold-toggle"
+          aria-expanded={showHeatmap}
+          onClick={() => setShowHeatmap((v) => !v)}
+        >
+          {showHeatmap ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <span>Focus Trend · 近 24 周投入热力图</span>
+        </button>
+        {showHeatmap && (
+          <div className="ed-heatmap-body">
+            <FocusHeatmap days={heatmap} plans={plans} todayIso={summary.date} />
+          </div>
+        )}
+      </div>
     </div>
   );
 }

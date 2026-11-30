@@ -1,28 +1,24 @@
 import { useEffect, useState } from "react";
-import { Clock, Layers, ListTodo, PanelTop, ShieldAlert, Sliders } from "lucide-react";
+import { Moon, Settings, Sun } from "lucide-react";
 import { bridge } from "./api/bridge";
 import { desktopApi } from "./api/tauri";
 import { BrandMark } from "./components/BrandMark";
+import { isRoutineCategory, minutes, routineLabel } from "./components/ledger/tone";
 import { DesktopWidgetWindow } from "./components/widgets/DesktopWidgetWindow";
-import { WidgetLab, renderConceptWidget } from "./components/widgets/WidgetLab";
+import { KomaGlanceWidget } from "./components/widgets/KomaGlanceWidget";
 import {
-  WIDGET_CONCEPTS,
-  loadSavedConcept,
   loadSavedDockMode,
-  saveConcept,
   saveDockMode,
   type DesktopDockMode,
-  type WidgetConceptId,
 } from "./components/widgets/types";
-import { OutboundLogPage } from "./pages/OutboundLogPage";
 import { PlansPage } from "./pages/PlansPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TodayPage } from "./pages/TodayPage";
-import { THEMES, loadSavedTheme, saveTheme, type ThemeId } from "./themes/themes";
+import { TodosPage } from "./pages/TodosPage";
+import { loadSavedTheme, saveTheme, type ThemeId } from "./themes/themes";
 import type { AppSnapshot, PrivacySettingsDto } from "./types/ledger";
 
-type ViewMode = "widget" | "panel";
-type TabId = "today" | "plans" | "outbound" | "settings";
+type TabId = "today" | "todos" | "goals" | "settings";
 
 function getWindowKind(): "widget" | "main" | "studio" {
   const params = new URLSearchParams(window.location.search);
@@ -35,15 +31,10 @@ function getWindowKind(): "widget" | "main" | "studio" {
 export function App() {
   const windowKind = getWindowKind();
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>(
-    windowKind === "main" ? "panel" : "widget"
-  );
   const [activeTab, setActiveTab] = useState<TabId>("today");
-  const [showDockedWidget, setShowDockedWidget] = useState(false);
+  const [filterPlanId, setFilterPlanId] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>(() => loadSavedTheme());
-  const [activeConcept, setActiveConcept] = useState<WidgetConceptId>(() => loadSavedConcept());
   const [dockMode, setDockMode] = useState<DesktopDockMode>(() => loadSavedDockMode());
-  const [alwaysOnTop, setAlwaysOnTop] = useState(true);
 
   useEffect(() => {
     void bridge.getSnapshot().then(setSnapshot);
@@ -70,10 +61,9 @@ export function App() {
     };
   }, [windowKind]);
 
-  // Listen for cross-window localStorage sync (when Main Panel changes skin/dock mode)
+  // Cross-window sync (Main Panel <-> Widget)
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === "dg_widget_skin") setActiveConcept(loadSavedConcept());
       if (e.key === "dg_dock_mode") setDockMode(loadSavedDockMode());
       if (e.key === "dg_theme") setTheme(loadSavedTheme());
     };
@@ -83,34 +73,15 @@ export function App() {
 
   if (!snapshot) {
     return windowKind === "widget" ? null : (
-      <div className="loading-shell">正在加载时间账本...</div>
+      <div className="loading-shell">正在加载 Koma 时间账本...</div>
     );
   }
-
-  const conceptMeta =
-    WIDGET_CONCEPTS.find((c) => c.id === activeConcept) ?? WIDGET_CONCEPTS[0];
-
-  const handleSelectTheme = (next: ThemeId) => setTheme(next);
-
-  const handleSelectConcept = (id: WidgetConceptId) => {
-    setActiveConcept(id);
-    saveConcept(id);
-    const meta = WIDGET_CONCEPTS.find((c) => c.id === id);
-    if (meta) {
-      void desktopApi.syncSkin(id, meta.windowSize[0], meta.windowSize[1] + 26);
-    }
-  };
 
   const handleSelectDockMode = (mode: DesktopDockMode) => {
     setDockMode(mode);
     saveDockMode(mode);
-    void desktopApi.setDockMode(mode, conceptMeta.windowSize[0], conceptMeta.windowSize[1] + 26);
-  };
-
-  const handleToggleAlwaysOnTop = () => {
-    const next = !alwaysOnTop;
-    setAlwaysOnTop(next);
-    void desktopApi.setAlwaysOnTop(next);
+    const [w, h] = mode === "free" ? [220, 124] : [360, 124];
+    void desktopApi.setDockMode(mode, w, h);
   };
 
   const handleAddTodo = (title: string, planId: string | null) => {
@@ -143,196 +114,214 @@ export function App() {
     void bridge.savePrivacySettings(partial).then(setSnapshot);
   };
 
-  const openPanelOnToday = () => {
+  const openMainPanel = () => {
     if (windowKind === "widget" && desktopApi.isDesktop()) {
       void desktopApi.openMainPanel();
-      return;
     }
-    setActiveTab("today");
-    setViewMode("panel");
-  };
-
-  const conceptProps = {
-    summary: snapshot.summary,
-    blocks: snapshot.blocks,
-    plans: snapshot.plans,
-    todos: snapshot.todos,
-    widget: snapshot.widget,
-    onCorrectBlock: handleCorrectBlock,
-    onAddTodo: handleAddTodo,
-    onToggleTodo: handleToggleTodo,
-    onOpenMainPanel: openPanelOnToday,
   };
 
   // Dedicated transparent frameless widget window in Tauri
   if (windowKind === "widget") {
     return (
       <DesktopWidgetWindow
-        activeConcept={activeConcept}
         dockMode={dockMode}
         onStartDragging={() => void desktopApi.startDragging()}
-        onNotifyDockExpanded={(_expanded, w, h) =>
-          void desktopApi.resizeWidget(w, h, dockMode === "edge_dock")
-        }
-        {...conceptProps}
+        summary={snapshot.summary}
+        blocks={snapshot.blocks}
+        plans={snapshot.plans}
+        todos={snapshot.todos}
+        widget={snapshot.widget}
+        onCorrectBlock={handleCorrectBlock}
+        onAddTodo={handleAddTodo}
+        onToggleTodo={handleToggleTodo}
+        onOpenMainPanel={openMainPanel}
       />
     );
   }
 
+  // Build breakdown items for Arc frosted sidebar
+  const planItems = snapshot.plans
+    .filter((p) => p.today_ms > 0)
+    .sort((a, b) => b.today_ms - a.today_ms);
+  const routineMs = Object.entries(snapshot.summary.by_category)
+    .filter(([name, ms]) => ms > 0 && isRoutineCategory(name, snapshot.plans))
+    .reduce((acc, [, ms]) => acc + ms, 0);
+  const topRoutineName = Object.entries(snapshot.summary.by_category)
+    .filter(([name, ms]) => ms > 0 && isRoutineCategory(name, snapshot.plans))
+    .sort((a, b) => b[1] - a[1])[0]?.[0];
+
+  const totalMins = minutes(snapshot.summary.total_ms);
+  const fmtShort = (ms: number) => {
+    const m = minutes(ms);
+    const h = Math.floor(m / 60);
+    const rem = m % 60;
+    return h > 0 ? `${h}h ${rem}m` : `${rem}m`;
+  };
+
   return (
-    <div className="app-shell">
-      <header className="studio-topbar">
-        <div className="studio-brand">
-          <BrandMark size={22} framed />
-          <div className="studio-brand-copy">
-            <strong>DriftGuard</strong>
-            <span className="studio-tagline">做过的事，连成一天。</span>
-          </div>
-
-          {viewMode === "panel" && (
-            <nav className="nav-tabs" aria-label="主面板导航">
-              <button
-                type="button"
-                className={`nav-tab${activeTab === "today" ? " nav-tab-active" : ""}`}
-                onClick={() => setActiveTab("today")}
-              >
-                <Clock size={14} /> 今天
-              </button>
-              <button
-                type="button"
-                className={`nav-tab${activeTab === "plans" ? " nav-tab-active" : ""}`}
-                onClick={() => setActiveTab("plans")}
-              >
-                <ListTodo size={14} /> 计划与待办
-              </button>
-              <button
-                type="button"
-                className={`nav-tab${activeTab === "outbound" ? " nav-tab-active" : ""}`}
-                onClick={() => setActiveTab("outbound")}
-              >
-                <ShieldAlert size={14} /> 外发审计
-              </button>
-              <button
-                type="button"
-                className={`nav-tab${activeTab === "settings" ? " nav-tab-active" : ""}`}
-                onClick={() => setActiveTab("settings")}
-              >
-                <Sliders size={14} /> 设置与隐私
-              </button>
-            </nav>
-          )}
+    <div className={`koma-arc-desk${windowKind === "studio" ? " is-studio" : ""}`}>
+      {/* Browser preview shows floating glance widget in its natural position */}
+      {windowKind === "studio" && dockMode !== "hotkey_only" && (
+        <div className={dockMode === "free" ? "koma-studio-orb-wrap" : "koma-studio-island-wrap"}>
+          <KomaGlanceWidget
+            mode={dockMode === "free" ? "free" : "top_island"}
+            summary={snapshot.summary}
+            plans={snapshot.plans}
+            widget={snapshot.widget}
+            onOpenMainPanel={() => setActiveTab("today")}
+          />
         </div>
-
-        <div className="studio-controls">
-          {viewMode === "panel" && windowKind === "studio" && (
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              aria-pressed={showDockedWidget}
-              onClick={() => setShowDockedWidget((v) => !v)}
-            >
-              {showDockedWidget ? "隐藏浮窗" : "显示浮窗"}
-            </button>
-          )}
-
-          <div className="theme-segmented" role="radiogroup" aria-label="主面板风格">
-            {THEMES.map((t) => {
-              const active = t.id === theme;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className={`theme-seg-btn${active ? " is-active" : ""}`}
-                  title={`${t.name}：${t.tagline}`}
-                  onClick={() => handleSelectTheme(t.id)}
-                >
-                  <span
-                    className="theme-swatch"
-                    style={{ background: t.swatches.card, borderColor: t.swatches.ink }}
-                  >
-                    <i style={{ background: t.swatches.accent }} />
-                  </span>
-                  <span>{t.shortName}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="view-mode-switch" role="tablist" aria-label="视图模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === "widget"}
-              className={`mode-tab${viewMode === "widget" ? " mode-tab-active" : ""}`}
-              onClick={() => setViewMode("widget")}
-            >
-              <Layers size={14} /> 浮窗皮肤库
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === "panel"}
-              className={`mode-tab${viewMode === "panel" ? " mode-tab-active" : ""}`}
-              onClick={() => setViewMode("panel")}
-            >
-              <PanelTop size={14} /> 主面板
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {viewMode === "widget" ? (
-        <WidgetLab
-          activeConcept={activeConcept}
-          onSelectConcept={handleSelectConcept}
-          dockMode={dockMode}
-          onSelectDockMode={handleSelectDockMode}
-          alwaysOnTop={alwaysOnTop}
-          onToggleAlwaysOnTop={handleToggleAlwaysOnTop}
-          {...conceptProps}
-        />
-      ) : (
-        <>
-          <main className="main-content">
-            {activeTab === "today" && (
-              <TodayPage
-                summary={snapshot.summary}
-                blocks={snapshot.blocks}
-                plans={snapshot.plans}
-                activities={snapshot.activities}
-                heatmap={snapshot.heatmap}
-                outboundLogs={snapshot.outbound_logs}
-                onCorrectBlock={handleCorrectBlock}
-                onOpenOutbound={() => setActiveTab("outbound")}
-              />
-            )}
-            {activeTab === "plans" && (
-              <PlansPage
-                plans={snapshot.plans}
-                todos={snapshot.todos}
-                activities={snapshot.activities}
-                ruleCache={snapshot.rule_cache}
-                onAddTodo={handleAddTodo}
-                onToggleTodo={handleToggleTodo}
-                onAddPlan={handleAddPlan}
-                onBlacklistRule={handleBlacklistRule}
-              />
-            )}
-            {activeTab === "outbound" && <OutboundLogPage logs={snapshot.outbound_logs} />}
-            {activeTab === "settings" && (
-              <SettingsPage settings={snapshot.settings} onSaveSettings={handleSaveSettings} />
-            )}
-          </main>
-
-          {showDockedWidget && windowKind === "studio" && (
-            <div className="docked-concept-wrap">
-              {renderConceptWidget(activeConcept, conceptProps)}
-            </div>
-          )}
-        </>
       )}
+
+      <div className="koma-arc-win">
+        <aside className="koma-arc-side">
+          <div className="koma-arc-brand-row">
+            <div className="koma-arc-brand">
+              <BrandMark size={20} framed />
+              <span>Koma</span>
+            </div>
+            <button
+              type="button"
+              className="corner-icon-btn"
+              title={theme === "dark" ? "切换到浅色外观" : "切换到深色外观"}
+              aria-label="切换深浅外观"
+              onClick={() => setTheme((prev) => (prev === "dark" ? "paper" : "dark"))}
+            >
+              {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
+          </div>
+
+          <div className="koma-arc-favs" role="tablist" aria-label="主导航">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "today"}
+              className={`koma-arc-fav${activeTab === "today" ? " on" : ""}`}
+              onClick={() => setActiveTab("today")}
+            >
+              今天
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "todos"}
+              className={`koma-arc-fav${activeTab === "todos" ? " on" : ""}`}
+              onClick={() => setActiveTab("todos")}
+            >
+              待办
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "goals"}
+              className={`koma-arc-fav${activeTab === "goals" ? " on" : ""}`}
+              onClick={() => setActiveTab("goals")}
+            >
+              目标
+            </button>
+          </div>
+
+          <div className="koma-arc-breakdown">
+            <div className="side-kicker">Today · Breakdown</div>
+            <button
+              type="button"
+              className={`koma-side-tab${activeTab === "today" && filterPlanId === null ? " on" : ""}`}
+              onClick={() => {
+                setFilterPlanId(null);
+                setActiveTab("today");
+              }}
+            >
+              <span>All</span>
+              <span className="koma-side-val tabular-nums">{fmtShort(totalMins * 60_000)}</span>
+            </button>
+
+            {planItems.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`koma-side-tab${activeTab === "today" && filterPlanId === p.id ? " on" : ""}`}
+                onClick={() => {
+                  setFilterPlanId(p.id);
+                  setActiveTab("today");
+                }}
+              >
+                <span>{p.name}</span>
+                <span className="koma-side-val tabular-nums">{fmtShort(p.today_ms)}</span>
+              </button>
+            ))}
+
+            {routineMs > 0 && (
+              <button
+                type="button"
+                className={`koma-side-tab${activeTab === "today" && filterPlanId === "__routine__" ? " on" : ""}`}
+                onClick={() => {
+                  setFilterPlanId("__routine__");
+                  setActiveTab("today");
+                }}
+              >
+                <span>{planItems.length === 0 && topRoutineName ? routineLabel(topRoutineName) : "日常活动"}</span>
+                <span className="koma-side-val tabular-nums">{fmtShort(routineMs)}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="koma-side-footer">
+            <button
+              type="button"
+              className={`koma-side-settings-btn${activeTab === "settings" ? " on" : ""}`}
+              onClick={() => setActiveTab("settings")}
+            >
+              <Settings size={14} />
+              <span>偏好设置</span>
+            </button>
+          </div>
+        </aside>
+
+        <main className="koma-arc-page">
+          {activeTab === "today" && (
+            <TodayPage
+              summary={snapshot.summary}
+              blocks={snapshot.blocks}
+              plans={snapshot.plans}
+              activities={snapshot.activities}
+              heatmap={snapshot.heatmap}
+              outboundLogs={snapshot.outbound_logs}
+              filterPlanId={filterPlanId}
+              onClearFilter={() => setFilterPlanId(null)}
+              onCorrectBlock={handleCorrectBlock}
+            />
+          )}
+
+          {activeTab === "todos" && (
+            <TodosPage
+              plans={snapshot.plans}
+              todos={snapshot.todos}
+              onAddTodo={handleAddTodo}
+              onToggleTodo={handleToggleTodo}
+            />
+          )}
+
+          {activeTab === "goals" && (
+            <PlansPage
+              plans={snapshot.plans}
+              activities={snapshot.activities}
+              ruleCache={snapshot.rule_cache}
+              onAddPlan={handleAddPlan}
+              onBlacklistRule={handleBlacklistRule}
+            />
+          )}
+
+          {activeTab === "settings" && (
+            <SettingsPage
+              settings={snapshot.settings}
+              outboundLogs={snapshot.outbound_logs}
+              dockMode={dockMode}
+              onSelectDockMode={handleSelectDockMode}
+              onSaveSettings={handleSaveSettings}
+            />
+          )}
+        </main>
+      </div>
     </div>
   );
 }

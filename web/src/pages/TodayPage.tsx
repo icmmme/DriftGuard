@@ -15,30 +15,11 @@ interface TodayPageProps {
   activities: ActivityBreakdownItemDto[];
   heatmap: HeatmapDayDto[];
   outboundLogs: OutboundLogDto[];
+  filterPlanId: string | null;
+  onClearFilter: () => void;
   onCorrectBlock: (blockKey: string | string[], planId: string) => void;
-  onOpenOutbound: () => void;
 }
 
-export function TodayPage({
-  summary,
-  blocks,
-  plans,
-  activities,
-  heatmap,
-  outboundLogs,
-  onCorrectBlock,
-  onOpenOutbound,
-}: TodayPageProps) {
-  return (
-    <TodayOverview
-      summary={summary}
-      plans={plans}
-      blocks={blocks}
-      activities={activities}
-      heatmap={heatmap}
-      outboundLogs={outboundLogs}
-      onCorrectBlock={onCorrectBlock}
-      onOpenOutbound={onOpenOutbound}
-    />
-  );
+export function TodayPage(props: TodayPageProps) {
+  return <TodayOverview {...props} />;
 }

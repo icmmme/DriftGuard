@@ -30,9 +30,8 @@ export interface DockModeMeta {
 }
 
 export const DOCK_MODES: DockModeMeta[] = [
-  { id: "free", label: "桌面自由摆件", shortDesc: "透明异形窗口，自由拖放任意角落，可选图钉置顶" },
-  { id: "edge_dock", label: "右侧磁吸贴边", shortDesc: "平时缩成 8px 极细色边，鼠标贴边滑出完整皮肤" },
-  { id: "top_island", label: "顶部灵动岛", shortDesc: "吸附屏幕顶边居中胶囊，悬停/点击向下展开皮肤" },
+  { id: "top_island", label: "顶边灵动岛", shortDesc: "吸附屏幕中上，平时收成极窄药丸，悬停流体展开观测" },
+  { id: "free", label: "全局桌面小块", shortDesc: "透明摆件，任意处按住拖放并记忆位置，双击开主面板" },
   { id: "hotkey_only", label: "仅热键呼出", shortDesc: "桌面零常驻，按 Alt+D 或点托盘图标秒呼出" },
 ];
 
@@ -200,13 +199,14 @@ export function saveConcept(id: WidgetConceptId): void {
 export function loadSavedDockMode(): DesktopDockMode {
   try {
     const raw = window.localStorage.getItem(DOCK_STORAGE_KEY);
-    if (DOCK_MODES.some((d) => d.id === raw)) {
-      return raw as DesktopDockMode;
+    if (raw === "top_island" || raw === "free" || raw === "hotkey_only") {
+      return raw;
     }
+    if (raw === "edge_dock") return "top_island";
   } catch {
     // Ignore storage access errors.
   }
-  return "free";
+  return "top_island";
 }
 
 export function saveDockMode(mode: DesktopDockMode): void {
