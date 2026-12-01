@@ -7,12 +7,15 @@ use dg_core::{
     RuleCacheStatus, Segment, UserCorrection, UtcMs,
 };
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
 use tracing::debug;
+
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -26,6 +29,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0003_stage3_outbound_and_budget",
         include_str!("../../../migrations/0003_stage3_outbound_and_budget.sql"),
+    ),
+    (
+        "0004_daily_plan_totals",
+        include_str!("../migrations/0004_daily_plan_totals.sql"),
     ),
 ];
 
@@ -59,6 +66,13 @@ pub struct NewOutboundLog<'a> {
     pub redacted_payload: &'a str,
     pub result_summary: &'a str,
     pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyPlanTotalRow {
+    pub date_iso: String,
+    pub plan_id: String,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Error)]
@@ -115,6 +129,7 @@ impl Storage {
             }
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         let storage = Self { conn };
         storage.configure_and_migrate()?;
         Ok(storage)
@@ -123,6 +138,7 @@ impl Storage {
     /// Open an in-memory SQLite database (intended for unit/integration tests).
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         let storage = Self { conn };
         storage.configure_and_migrate()?;
         Ok(storage)
@@ -660,6 +676,97 @@ impl Storage {
         )?;
         Ok(())
     }
+
+    /// Upsert materialized daily plan duration totals (redacted of window titles and raw details).
+    pub fn upsert_daily_plan_totals(
+        &self,
+        entries: &[DailyPlanTotalRow],
+    ) -> Result<(), StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO daily_plan_totals (date_iso, plan_id, duration_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(date_iso, plan_id) DO UPDATE SET
+                    duration_ms = excluded.duration_ms",
+            )?;
+            for entry in entries {
+                let duration_ms = i64::try_from(entry.duration_ms).map_err(|_| {
+                    StorageError::InvalidData(format!(
+                        "daily_plan_totals duration_ms overflow: {}",
+                        entry.duration_ms
+                    ))
+                })?;
+                stmt.execute(params![entry.date_iso, entry.plan_id, duration_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query materialized daily plan totals for the inclusive ISO date range `[start_date_iso, end_date_iso]`.
+    pub fn query_daily_plan_totals_between(
+        &self,
+        start_date_iso: &str,
+        end_date_iso: &str,
+    ) -> Result<Vec<DailyPlanTotalRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT date_iso, plan_id, duration_ms
+             FROM daily_plan_totals
+             WHERE date_iso >= ?1 AND date_iso <= ?2
+             ORDER BY date_iso ASC, plan_id ASC",
+        )?;
+        let rows = stmt.query_map(params![start_date_iso, end_date_iso], |row| {
+            let date_iso: String = row.get(0)?;
+            let plan_id: String = row.get(1)?;
+            let duration_raw: i64 = row.get(2)?;
+            Ok((date_iso, plan_id, duration_raw))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (date_iso, plan_id, duration_raw) = row?;
+            let duration_ms = u64::try_from(duration_raw).map_err(|_| {
+                StorageError::InvalidData(format!(
+                    "negative duration_ms '{duration_raw}' in daily_plan_totals"
+                ))
+            })?;
+            out.push(DailyPlanTotalRow {
+                date_iso,
+                plan_id,
+                duration_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Purge raw event details older than `cutoff_utc_ms` and redact window titles on expired
+    /// segments, while leaving materialized `daily_plan_totals` intact.
+    ///
+    /// A `retention_days` of `0` disables purging and returns `Ok(0)` without modifying data.
+    pub fn purge_expired_details(
+        &self,
+        retention_days: u32,
+        cutoff_utc_ms: UtcMs,
+    ) -> Result<usize, StorageError> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let cutoff = cutoff_utc_ms.as_i64();
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted_raw_events =
+            tx.execute("DELETE FROM raw_event WHERE utc_ms < ?1", params![cutoff])?;
+        let redacted_segments = tx.execute(
+            "UPDATE segment
+             SET title = NULL
+             WHERE start_utc_ms < ?1 AND end_utc_ms <= ?1 AND title IS NOT NULL",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(deleted_raw_events.saturating_add(redacted_segments))
+    }
 }
 
 #[derive(Serialize)]
@@ -914,5 +1021,331 @@ mod tests {
         let (toks, shots) = storage.get_daily_budget_usage("2026-11-28").unwrap();
         assert_eq!(toks, 1750);
         assert_eq!(shots, 1);
+    }
+
+    #[test]
+    fn daily_plan_totals_upsert_and_query_between() -> Result<(), StorageError> {
+        let storage = Storage::open_in_memory()?;
+
+        storage.upsert_daily_plan_totals(&[])?;
+        assert!(storage
+            .query_daily_plan_totals_between("2026-11-01", "2026-11-30")?
+            .is_empty());
+
+        storage.upsert_daily_plan_totals(&[
+            DailyPlanTotalRow {
+                date_iso: "2026-11-28".to_string(),
+                plan_id: "prod".to_string(),
+                duration_ms: 1_200_000,
+            },
+            DailyPlanTotalRow {
+                date_iso: "2026-11-27".to_string(),
+                plan_id: "study".to_string(),
+                duration_ms: 900_000,
+            },
+            DailyPlanTotalRow {
+                date_iso: "2026-11-28".to_string(),
+                plan_id: "alpha".to_string(),
+                duration_ms: 300_000,
+            },
+            DailyPlanTotalRow {
+                date_iso: "2026-12-01".to_string(),
+                plan_id: "prod".to_string(),
+                duration_ms: 600_000,
+            },
+        ])?;
+
+        // Overwrite an existing (date_iso, plan_id) entry while leaving others intact.
+        storage.upsert_daily_plan_totals(&[DailyPlanTotalRow {
+            date_iso: "2026-11-28".to_string(),
+            plan_id: "prod".to_string(),
+            duration_ms: 1_500_000,
+        }])?;
+
+        let rows = storage.query_daily_plan_totals_between("2026-11-27", "2026-11-28")?;
+        assert_eq!(
+            rows,
+            vec![
+                DailyPlanTotalRow {
+                    date_iso: "2026-11-27".to_string(),
+                    plan_id: "study".to_string(),
+                    duration_ms: 900_000,
+                },
+                DailyPlanTotalRow {
+                    date_iso: "2026-11-28".to_string(),
+                    plan_id: "alpha".to_string(),
+                    duration_ms: 300_000,
+                },
+                DailyPlanTotalRow {
+                    date_iso: "2026-11-28".to_string(),
+                    plan_id: "prod".to_string(),
+                    duration_ms: 1_500_000,
+                },
+            ]
+        );
+
+        let dec_rows = storage.query_daily_plan_totals_between("2026-12-01", "2026-12-01")?;
+        assert_eq!(
+            dec_rows,
+            vec![DailyPlanTotalRow {
+                date_iso: "2026-12-01".to_string(),
+                plan_id: "prod".to_string(),
+                duration_ms: 600_000,
+            }]
+        );
+
+        let overflow = storage.upsert_daily_plan_totals(&[DailyPlanTotalRow {
+            date_iso: "2026-12-01".to_string(),
+            plan_id: "prod".to_string(),
+            duration_ms: u64::MAX,
+        }]);
+        assert!(matches!(overflow, Err(StorageError::InvalidData(_))));
+
+        Ok(())
+    }
+
+    #[test]
+    fn open_sets_busy_timeout_and_survives_concurrent_writes() -> Result<(), StorageError> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "dg_storage_busy_timeout_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let db_path = temp_dir.join("busy_test.db");
+
+        let storage = Storage::open(&db_path)?;
+        let busy_ms: i64 = storage
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        assert_eq!(busy_ms, 5_000);
+
+        // Hold an IMMEDIATE write lock on connection 1 while thread 2 opens and writes via Storage::open.
+        storage.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let db_path_clone = db_path.clone();
+        let writer = std::thread::spawn(move || -> Result<(), StorageError> {
+            let s2 = Storage::open(&db_path_clone)?;
+            s2.upsert_daily_plan_totals(&[DailyPlanTotalRow {
+                date_iso: "2026-12-01".to_string(),
+                plan_id: "prod".to_string(),
+                duration_ms: 42_000,
+            }])?;
+            Ok(())
+        });
+
+        std::thread::sleep(Duration::from_millis(150));
+        storage.conn.execute_batch("COMMIT;")?;
+
+        let writer_res = writer
+            .join()
+            .map_err(|_| StorageError::InvalidData("concurrent writer thread panicked".into()))?;
+        writer_res?;
+
+        let rows = storage.query_daily_plan_totals_between("2026-12-01", "2026-12-01")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].duration_ms, 42_000);
+
+        drop(storage);
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn purge_expired_details_preserves_daily_plan_totals() -> Result<(), StorageError> {
+        let storage = Storage::open_in_memory()?;
+        let cutoff = UtcMs(1_000_000);
+
+        // Materialize daily plan totals before purging historical details.
+        storage.upsert_daily_plan_totals(&[
+            DailyPlanTotalRow {
+                date_iso: "2026-10-15".to_string(),
+                plan_id: "prod".to_string(),
+                duration_ms: 3_600_000,
+            },
+            DailyPlanTotalRow {
+                date_iso: "2026-11-30".to_string(),
+                plan_id: "prod".to_string(),
+                duration_ms: 1_800_000,
+            },
+        ])?;
+
+        // Expired raw events (< cutoff) and retained raw events (>= cutoff).
+        storage.append_raw_event(&RawEvent {
+            utc_ms: UtcMs(100_000),
+            mono_ms: MonoMs(100_000),
+            kind: RawEventKind::ForegroundChanged,
+            process_name: Some("code.exe".to_string()),
+            title: Some(Redacted::new("old_secret.rs".to_string())),
+            metadata_json: None,
+            is_blacklisted: false,
+        })?;
+        storage.append_raw_event(&RawEvent {
+            utc_ms: UtcMs(999_999),
+            mono_ms: MonoMs(999_999),
+            kind: RawEventKind::ForegroundChanged,
+            process_name: Some("chrome.exe".to_string()),
+            title: Some(Redacted::new("old_tab".to_string())),
+            metadata_json: None,
+            is_blacklisted: false,
+        })?;
+        storage.append_raw_event(&RawEvent {
+            utc_ms: cutoff,
+            mono_ms: MonoMs(1_000_000),
+            kind: RawEventKind::ForegroundChanged,
+            process_name: Some("code.exe".to_string()),
+            title: Some(Redacted::new("retained_at_cutoff.rs".to_string())),
+            metadata_json: None,
+            is_blacklisted: false,
+        })?;
+
+        // Expired segment (completely before cutoff), straddling segment, and retained segment.
+        storage.insert_segment(&Segment {
+            start_utc_ms: UtcMs(100_000),
+            end_utc_ms: UtcMs(500_000),
+            start_mono_ms: MonoMs(100_000),
+            end_mono_ms: MonoMs(500_000),
+            process_name: Some("code.exe".to_string()),
+            title: Some(Redacted::new("expired_title.rs".to_string())),
+            category: "开发工具".to_string(),
+            rule_id: Some("dev-editors".to_string()),
+            is_blacklisted: false,
+            is_idle: false,
+        })?;
+        storage.insert_segment(&Segment {
+            start_utc_ms: UtcMs(900_000),
+            end_utc_ms: UtcMs(1_100_000),
+            start_mono_ms: MonoMs(900_000),
+            end_mono_ms: MonoMs(1_100_000),
+            process_name: Some("code.exe".to_string()),
+            title: Some(Redacted::new("straddling_title.rs".to_string())),
+            category: "开发工具".to_string(),
+            rule_id: Some("dev-editors".to_string()),
+            is_blacklisted: false,
+            is_idle: false,
+        })?;
+        storage.insert_segment(&Segment {
+            start_utc_ms: UtcMs(1_200_000),
+            end_utc_ms: UtcMs(1_500_000),
+            start_mono_ms: MonoMs(1_200_000),
+            end_mono_ms: MonoMs(1_500_000),
+            process_name: Some("chrome.exe".to_string()),
+            title: Some(Redacted::new("recent_title".to_string())),
+            category: "浏览器".to_string(),
+            rule_id: Some("browsers".to_string()),
+            is_blacklisted: false,
+            is_idle: false,
+        })?;
+
+        // retention_days == 0 disables purge.
+        assert_eq!(storage.purge_expired_details(0, cutoff)?, 0);
+        assert_eq!(storage.count_raw_events()?, 3);
+
+        // Purge with retention_days = 30 removes 2 raw events and redacts 1 expired segment title.
+        let affected = storage.purge_expired_details(30, cutoff)?;
+        assert_eq!(affected, 3);
+
+        // Repeat purge is idempotent.
+        assert_eq!(storage.purge_expired_details(30, cutoff)?, 0);
+
+        let raw_events = storage.query_raw_events_between(UtcMs(0), UtcMs(2_000_000))?;
+        assert_eq!(raw_events.len(), 1);
+        assert_eq!(raw_events[0].utc_ms, cutoff);
+
+        let segments = storage.query_segments_between(UtcMs(0), UtcMs(2_000_000))?;
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].title, None);
+        assert_eq!(
+            segments[1].title.as_ref().map(|t| t.expose().as_str()),
+            Some("straddling_title.rs")
+        );
+        assert_eq!(
+            segments[2].title.as_ref().map(|t| t.expose().as_str()),
+            Some("recent_title")
+        );
+
+        // Materialized daily_plan_totals remain completely intact after detail purge.
+        let totals = storage.query_daily_plan_totals_between("2026-10-01", "2026-12-31")?;
+        assert_eq!(
+            totals,
+            vec![
+                DailyPlanTotalRow {
+                    date_iso: "2026-10-15".to_string(),
+                    plan_id: "prod".to_string(),
+                    duration_ms: 3_600_000,
+                },
+                DailyPlanTotalRow {
+                    date_iso: "2026-11-30".to_string(),
+                    plan_id: "prod".to_string(),
+                    duration_ms: 1_800_000,
+                },
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_existing_v3_database_preserving_data() -> Result<(), StorageError> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "dg_storage_v3_upgrade_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&temp_dir)?;
+        let db_path = temp_dir.join("legacy_v3.db");
+
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version TEXT PRIMARY KEY,
+                    applied_at_ms INTEGER NOT NULL
+                );",
+            )?;
+            for &(version, sql) in &MIGRATIONS[..3] {
+                conn.execute_batch(sql)?;
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 1000)",
+                    params![version],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO segment (
+                    start_utc_ms, end_utc_ms, start_mono_ms, end_mono_ms,
+                    process_name, title, category, rule_id, is_blacklisted, is_idle
+                 ) VALUES (1000, 61000, 1000, 61000, 'code.exe', 'main.rs', '开发工具', NULL, 0, 0)",
+                [],
+            )?;
+        }
+
+        let storage = Storage::open(&db_path)?;
+        let applied_count: i64 = storage.conn.query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = '0004_daily_plan_totals'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(applied_count, 1);
+
+        let segments = storage.query_segments_between(UtcMs(0), UtcMs(100_000))?;
+        assert_eq!(segments.len(), 1);
+
+        storage.upsert_daily_plan_totals(&[DailyPlanTotalRow {
+            date_iso: "2026-11-30".to_string(),
+            plan_id: "prod".to_string(),
+            duration_ms: 60_000,
+        }])?;
+        assert_eq!(
+            storage
+                .query_daily_plan_totals_between("2026-11-30", "2026-11-30")?
+                .len(),
+            1
+        );
+
+        drop(storage);
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
     }
 }
