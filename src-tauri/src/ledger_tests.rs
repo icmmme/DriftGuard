@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicUsize;
 const MIN: u64 = 60_000;
 struct Fixture {
     state: DesktopState,
+    live_tx: tokio::sync::watch::Sender<Option<LiveActivityState>>,
     dir: PathBuf,
     date: NaiveDate,
 }
@@ -19,6 +20,7 @@ impl Fixture {
         std::fs::create_dir(&dir).unwrap();
         let settings = PrivacySettingsDto::default();
         let (blacklist, _) = tokio::sync::watch::channel(settings.blacklist());
+        let (live_tx, live_state) = tokio::sync::watch::channel::<Option<LiveActivityState>>(None);
         let state = DesktopState {
             db_path: dir.join("test.db"),
             settings_path: dir.join("settings.json"),
@@ -26,6 +28,7 @@ impl Fixture {
             rules: RulesConfig::from_toml_str(DEFAULT_RULES_TOML).unwrap(),
             settings: Mutex::new(settings),
             blacklist,
+            live_state,
             history: Mutex::default(),
             user_wants_visible: Arc::new(AtomicBool::new(false)),
             hidden_by_fullscreen: Arc::new(AtomicBool::new(false)),
@@ -33,6 +36,7 @@ impl Fixture {
         };
         Self {
             state,
+            live_tx,
             dir,
             date: NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
         }
@@ -201,4 +205,304 @@ fn custom_blacklist_is_persisted_published_and_scrubs_the_open_segment() {
             assert!(e.title.is_none() && e.process_name.is_none() && e.metadata_json.is_none());
         }
     }
+}
+
+#[test]
+fn live_state_merges_active_non_idle_and_redacts_blacklisted() -> Result<(), String> {
+    let f = Fixture::new();
+    f.state
+        .open_storage()?
+        .upsert_plan(&Plan {
+            id: "plan_alpha".into(),
+            name: "Alpha Project".into(),
+            description: "Alpha work".into(),
+            keywords: vec![],
+            repos: vec!["alpha-repo".into()],
+            domains: vec![],
+            archived: false,
+        })
+        .map_err(|e| e.to_string())?;
+
+    // Persisted segment: 0..10m on self.date
+    f.segment(0, 10, "persisted-work", false);
+    let midnight = ledger_days::midnight(f.date)?.0;
+
+    // 1. Live non-idle active segment starting at 10m and pulsing up to 14m
+    f.live_tx.send_replace(Some(LiveActivityState {
+        process_name: Some("code.exe".into()),
+        title: Some("main.rs - alpha-repo - Visual Studio Code".into()),
+        category: "开发工具".into(),
+        is_blacklisted: false,
+        is_idle: false,
+        start_utc_ms: UtcMs(midnight + 10 * MIN as i64),
+        last_heartbeat_utc_ms: UtcMs(midnight + 14 * MIN as i64),
+    }));
+    let snap = snapshot_for_date(&f.state, f.date)?;
+    assert_eq!(snap.widget.current_label, "Alpha Project");
+    assert_eq!(snap.widget.current_status, "tentative");
+    assert_eq!(snap.widget.segment_duration_ms, 4 * MIN);
+    assert_eq!(snap.widget.today_total_ms, 14 * MIN);
+    assert_eq!(snap.summary.total_ms, 10 * MIN);
+    assert_eq!(
+        snap.summary.identified_ms + snap.summary.unidentified_ms + snap.summary.blacklisted_ms,
+        snap.summary.total_ms
+    );
+
+    // 2. Live blacklisted window must redact label and mark status as blacklisted
+    f.live_tx.send_replace(Some(LiveActivityState {
+        process_name: Some("keepassxc.exe".into()),
+        title: Some("Secret Vault Password".into()),
+        category: "仅计时（黑名单）".into(),
+        is_blacklisted: false,
+        is_idle: false,
+        start_utc_ms: UtcMs(midnight + 10 * MIN as i64),
+        last_heartbeat_utc_ms: UtcMs(midnight + 12 * MIN as i64),
+    }));
+    let snap_blacklisted = snapshot_for_date(&f.state, f.date)?;
+    assert_eq!(snap_blacklisted.widget.current_label, "仅计时（黑名单）");
+    assert_eq!(snap_blacklisted.widget.current_status, "blacklisted");
+    assert!(!snap_blacklisted.widget.current_label.contains("Secret"));
+    assert_eq!(snap_blacklisted.widget.segment_duration_ms, 2 * MIN);
+    assert_eq!(snap_blacklisted.widget.today_total_ms, 12 * MIN);
+
+    // 3. Idle live state must not inflate active segment or today_total_ms
+    f.live_tx.send_replace(Some(LiveActivityState {
+        process_name: None,
+        title: None,
+        category: "可能空闲".into(),
+        is_blacklisted: false,
+        is_idle: true,
+        start_utc_ms: UtcMs(midnight + 12 * MIN as i64),
+        last_heartbeat_utc_ms: UtcMs(midnight + 20 * MIN as i64),
+    }));
+    let snap_idle = snapshot_for_date(&f.state, f.date)?;
+    assert_eq!(snap_idle.widget.today_total_ms, 10 * MIN);
+    assert_eq!(snap_idle.widget.segment_duration_ms, 10 * MIN);
+
+    // 4. Stale live state earlier than persisted segment must be ignored
+    f.live_tx.send_replace(Some(LiveActivityState {
+        process_name: Some("code.exe".into()),
+        title: Some("main.rs - alpha-repo - Visual Studio Code".into()),
+        category: "开发工具".into(),
+        is_blacklisted: false,
+        is_idle: false,
+        start_utc_ms: UtcMs(midnight + 2 * MIN as i64),
+        last_heartbeat_utc_ms: UtcMs(midnight + 9 * MIN as i64),
+    }));
+    let snap_stale = snapshot_for_date(&f.state, f.date)?;
+    assert_eq!(snap_stale.widget.today_total_ms, 10 * MIN);
+    assert_eq!(snap_stale.widget.current_label, "其他应用");
+
+    Ok(())
+}
+
+#[test]
+fn retention_purge_materializes_daily_plan_totals_and_preserves_history_and_heatmap(
+) -> Result<(), String> {
+    let f = Fixture::new();
+    let storage = f.state.open_storage()?;
+    storage
+        .upsert_plan(&Plan {
+            id: "QA".into(),
+            name: "QA Plan".into(),
+            description: String::new(),
+            keywords: vec![],
+            repos: vec!["qa-repo".into()],
+            domains: vec![],
+            archived: false,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let old_date = f
+        .date
+        .checked_sub_days(Days::new(40))
+        .ok_or_else(|| "invalid old date".to_string())?;
+    let recent_date = f
+        .date
+        .checked_sub_days(Days::new(2))
+        .ok_or_else(|| "invalid recent date".to_string())?;
+
+    let old_midnight = ledger_days::midnight(old_date)?.0;
+    let recent_midnight = ledger_days::midnight(recent_date)?.0;
+    let today_midnight = ledger_days::midnight(f.date)?.0;
+
+    // Old expired day (40 days ago): 25m matched via workspace repo in title + 10m routine browser
+    storage
+        .insert_segment(&Segment {
+            start_utc_ms: UtcMs(old_midnight + 60 * MIN as i64),
+            end_utc_ms: UtcMs(old_midnight + 85 * MIN as i64),
+            start_mono_ms: MonoMs(100 * MIN),
+            end_mono_ms: MonoMs(125 * MIN),
+            process_name: Some("code.exe".into()),
+            title: Some(Redacted::new(
+                "test.rs - qa-repo - Visual Studio Code".into(),
+            )),
+            category: "开发工具".into(),
+            rule_id: Some("dev-editors".into()),
+            is_blacklisted: false,
+            is_idle: false,
+        })
+        .map_err(|e| e.to_string())?;
+    storage
+        .insert_segment(&Segment {
+            start_utc_ms: UtcMs(old_midnight + 90 * MIN as i64),
+            end_utc_ms: UtcMs(old_midnight + 100 * MIN as i64),
+            start_mono_ms: MonoMs(130 * MIN),
+            end_mono_ms: MonoMs(140 * MIN),
+            process_name: Some("chrome.exe".into()),
+            title: Some(Redacted::new("release checklist".into())),
+            category: "浏览器".into(),
+            rule_id: Some("browsers".into()),
+            is_blacklisted: false,
+            is_idle: false,
+        })
+        .map_err(|e| e.to_string())?;
+
+    // Recent retained day (2 days ago): 15m matched to QA
+    storage
+        .insert_segment(&Segment {
+            start_utc_ms: UtcMs(recent_midnight + 60 * MIN as i64),
+            end_utc_ms: UtcMs(recent_midnight + 75 * MIN as i64),
+            start_mono_ms: MonoMs(200 * MIN),
+            end_mono_ms: MonoMs(215 * MIN),
+            process_name: Some("code.exe".into()),
+            title: Some(Redacted::new(
+                "recent.rs - qa-repo - Visual Studio Code".into(),
+            )),
+            category: "开发工具".into(),
+            rule_id: Some("dev-editors".into()),
+            is_blacklisted: false,
+            is_idle: false,
+        })
+        .map_err(|e| e.to_string())?;
+
+    // Today: 5m matched to QA
+    storage
+        .insert_segment(&Segment {
+            start_utc_ms: UtcMs(today_midnight + 60 * MIN as i64),
+            end_utc_ms: UtcMs(today_midnight + 65 * MIN as i64),
+            start_mono_ms: MonoMs(300 * MIN),
+            end_mono_ms: MonoMs(305 * MIN),
+            process_name: Some("code.exe".into()),
+            title: Some(Redacted::new(
+                "today.rs - qa-repo - Visual Studio Code".into(),
+            )),
+            category: "开发工具".into(),
+            rule_id: Some("dev-editors".into()),
+            is_blacklisted: false,
+            is_idle: false,
+        })
+        .map_err(|e| e.to_string())?;
+    drop(storage);
+
+    let snap_before = snapshot_for_date(&f.state, f.date)?;
+    let qa_before = snap_before
+        .plans
+        .iter()
+        .find(|p| p.id == "QA")
+        .ok_or_else(|| "missing QA plan before purge".to_string())?;
+    assert_eq!(
+        (qa_before.today_ms, qa_before.total_ms),
+        (5 * MIN, 45 * MIN)
+    );
+
+    let old_iso = old_date.format("%Y-%m-%d").to_string();
+    let old_heat_before = snap_before
+        .heatmap
+        .iter()
+        .find(|h| h.date == old_iso)
+        .ok_or_else(|| "missing old day in heatmap before purge".to_string())?;
+    assert_eq!(old_heat_before.total_ms, 35 * MIN);
+    assert_eq!(old_heat_before.by_plan.get("QA").copied(), Some(25 * MIN));
+
+    // Materialize expired days and purge details older than 30 days.
+    let affected = materialize_and_purge_for_date(&f.state.db_path, &f.state.rules, 30, f.date)?;
+    assert_eq!(affected, 2);
+
+    // Verify expired segment titles were redacted while recent/today titles remain intact.
+    let storage = f.state.open_storage()?;
+    let old_segs = storage
+        .query_segments_between(UtcMs(old_midnight), UtcMs(old_midnight + 200 * MIN as i64))
+        .map_err(|e| e.to_string())?;
+    assert!(old_segs.iter().all(|s| s.title.is_none()));
+    let recent_segs = storage
+        .query_segments_between(
+            UtcMs(recent_midnight),
+            UtcMs(recent_midnight + 200 * MIN as i64),
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(recent_segs.iter().all(|s| s.title.is_some()));
+    drop(storage);
+
+    // Verify snapshot after purge preserves exact Plan cumulative total and 24-week heatmap without double counting.
+    let snap_after = snapshot_for_date(&f.state, f.date)?;
+    let qa_after = snap_after
+        .plans
+        .iter()
+        .find(|p| p.id == "QA")
+        .ok_or_else(|| "missing QA plan after purge".to_string())?;
+    assert_eq!((qa_after.today_ms, qa_after.total_ms), (5 * MIN, 45 * MIN));
+    let old_heat_after = snap_after
+        .heatmap
+        .iter()
+        .find(|h| h.date == old_iso)
+        .ok_or_else(|| "missing old day in heatmap after purge".to_string())?;
+    assert_eq!(old_heat_after.total_ms, 35 * MIN);
+    assert_eq!(old_heat_after.by_plan.get("QA").copied(), Some(25 * MIN));
+
+    // Re-running materialization + purge on already-purged days must not overwrite materialized totals with 0.
+    let second_affected =
+        materialize_and_purge_for_date(&f.state.db_path, &f.state.rules, 30, f.date)?;
+    assert_eq!(second_affected, 0);
+    let snap_recheck = snapshot_for_date(&f.state, f.date)?;
+    let qa_recheck = snap_recheck
+        .plans
+        .iter()
+        .find(|p| p.id == "QA")
+        .ok_or_else(|| "missing QA plan after repeat purge".to_string())?;
+    assert_eq!(qa_recheck.total_ms, 45 * MIN);
+
+    Ok(())
+}
+
+#[test]
+fn atomic_write_replaces_settings_and_widget_pos_without_leaving_temp_files() -> Result<(), String>
+{
+    let f = Fixture::new();
+
+    save_widget_pos(&f.state.pos_path, SavedWidgetPos { x: 120, y: 240 });
+    save_widget_pos(&f.state.pos_path, SavedWidgetPos { x: 480, y: 360 });
+    let pos_raw = std::fs::read_to_string(&f.state.pos_path).map_err(|e| e.to_string())?;
+    let pos: SavedWidgetPos = serde_json::from_str(&pos_raw).map_err(|e| e.to_string())?;
+    assert_eq!((pos.x, pos.y), (480, 360));
+
+    update_privacy_settings(
+        &f.state,
+        PrivacySettingsPatch {
+            outbound_level: Some("local_only".into()),
+            blacklist_processes: None,
+            blacklist_keywords: None,
+            text_model_base_url: None,
+            text_model_name: None,
+            vision_model_base_url: None,
+            vision_model_name: None,
+            retention_days: Some(14),
+        },
+    )?;
+    let loaded = load_settings_file(&f.state.settings_path);
+    assert_eq!(loaded.outbound_level, "local_only");
+    assert_eq!(loaded.retention_days, 14);
+
+    let leftover_tmp = std::fs::read_dir(&f.dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".tmp"))
+        });
+    assert!(!leftover_tmp);
+
+    Ok(())
 }

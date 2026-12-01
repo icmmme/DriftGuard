@@ -12,16 +12,20 @@
 mod ledger_days;
 #[cfg(test)]
 mod ledger_tests;
-use chrono::{Duration as ChronoDuration, Local, NaiveDate};
+use chrono::{Days, Duration as ChronoDuration, Local, NaiveDate};
 use dg_core::rules::BlacklistSettings;
-use dg_core::{AttributionStatus, CoreEngine, Plan, RulesConfig, SystemSignal, Todo};
-use dg_runtime::{IdleProbe, Runtime};
-use dg_storage::{Storage, TodoRow};
+use dg_core::{
+    classify_activity, extract_context, AttributionStatus, CoreEngine, MatchKind, Plan, Redacted,
+    RulesConfig, Segment, SystemSignal, Todo, UtcMs,
+};
+use dg_runtime::{IdleProbe, LiveActivityState, Runtime};
+use dg_storage::{DailyPlanTotalRow, Storage, TodoRow};
 use dg_win::{is_fullscreen_app_active, now_utc_and_mono, WinCollector, WinIdleProbe};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -248,17 +252,52 @@ struct SavedWidgetPos {
     y: i32,
 }
 
-fn save_widget_pos(path: &Path, pos: SavedWidgetPos) {
+/// Atomically write `bytes` to `path` via a same-directory temp file and `std::fs::rename`.
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
     }
-    if let Ok(json) = serde_json::to_string(&pos) {
-        let _ = std::fs::write(path, json);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid target file path".to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+fn save_widget_pos(path: &Path, pos: SavedWidgetPos) {
+    if let Ok(json) = serde_json::to_vec(&pos) {
+        if let Err(err) = atomic_write_file(path, &json) {
+            warn!(%err, "failed to save widget position atomically");
+        }
     }
 }
 
 struct DesktopState {
     blacklist: tokio::sync::watch::Sender<BlacklistSettings>,
+    live_state: tokio::sync::watch::Receiver<Option<LiveActivityState>>,
     history: Mutex<ledger_days::History>,
     db_path: PathBuf,
     settings_path: PathBuf,
@@ -565,6 +604,40 @@ fn snapshot_for_date(state: &DesktopState, today: NaiveDate) -> Result<AppSnapsh
         });
     }
 
+    let latest_block = block_dtos.last();
+    let (base_label, base_status, base_seg_dur_ms) = if let Some(lb) = latest_block {
+        let first = lb.attributions.first();
+        (
+            first
+                .map(|a| a.plan_name.clone())
+                .unwrap_or_else(|| "记录中".to_string()),
+            if lb.is_blacklisted {
+                "blacklisted".to_string()
+            } else {
+                first
+                    .map(|a| a.status.clone())
+                    .unwrap_or_else(|| "final".to_string())
+            },
+            lb.duration_ms,
+        )
+    } else {
+        ("等待记录".to_string(), "final".to_string(), 0)
+    };
+    let (current_label, current_status, segment_duration_ms, widget_today_total_ms) =
+        merge_live_state_into_widget(
+            state,
+            day_start,
+            day_end,
+            &raw,
+            &plans_raw,
+            &core_todos,
+            &rule_cache,
+            total_ms,
+            base_label,
+            base_status,
+            base_seg_dur_ms,
+        );
+
     let plan_dtos: Vec<PlanDto> = plans_raw
         .into_iter()
         .map(|p| {
@@ -593,26 +666,6 @@ fn snapshot_for_date(state: &DesktopState, today: NaiveDate) -> Result<AppSnapsh
         .collect();
     top_plans.sort_by_key(|a| std::cmp::Reverse(a.today_ms));
     top_plans.truncate(3);
-
-    let latest_block = block_dtos.last();
-    let (current_label, current_status, segment_duration_ms) = if let Some(lb) = latest_block {
-        let first = lb.attributions.first();
-        (
-            first
-                .map(|a| a.plan_name.clone())
-                .unwrap_or_else(|| "记录中".to_string()),
-            if lb.is_blacklisted {
-                "blacklisted".to_string()
-            } else {
-                first
-                    .map(|a| a.status.clone())
-                    .unwrap_or_else(|| "final".to_string())
-            },
-            lb.duration_ms,
-        )
-    } else {
-        ("等待记录".to_string(), "final".to_string(), 0)
-    };
 
     let outbound_logs: Vec<OutboundLogDto> = outbound_raw
         .into_iter()
@@ -673,10 +726,230 @@ fn snapshot_for_date(state: &DesktopState, today: NaiveDate) -> Result<AppSnapsh
             current_label,
             current_status,
             segment_duration_ms,
-            today_total_ms: total_ms,
+            today_total_ms: widget_today_total_ms,
             top_plans,
         },
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_live_state_into_widget(
+    state: &DesktopState,
+    day_start: UtcMs,
+    day_end: UtcMs,
+    raw: &[Segment],
+    plans: &[Plan],
+    todos: &[Todo],
+    rule_cache: &dg_core::RuleCache,
+    total_ms: u64,
+    mut current_label: String,
+    mut current_status: String,
+    mut segment_duration_ms: u64,
+) -> (String, String, u64, u64) {
+    let mut today_total_ms = total_ms;
+    let live_opt = state.live_state.borrow().clone();
+    let Some(live) = live_opt else {
+        return (
+            current_label,
+            current_status,
+            segment_duration_ms,
+            today_total_ms,
+        );
+    };
+    if live.is_idle {
+        return (
+            current_label,
+            current_status,
+            segment_duration_ms,
+            today_total_ms,
+        );
+    }
+
+    let live_start = live.start_utc_ms.as_i64();
+    let live_hb = live.last_heartbeat_utc_ms.as_i64().max(live_start);
+    if live_start >= day_end.as_i64() || live_hb < day_start.as_i64() {
+        return (
+            current_label,
+            current_status,
+            segment_duration_ms,
+            today_total_ms,
+        );
+    }
+    if live_hb == day_start.as_i64() && live_start < day_start.as_i64() {
+        return (
+            current_label,
+            current_status,
+            segment_duration_ms,
+            today_total_ms,
+        );
+    }
+
+    let last_persisted_end = raw.iter().map(|s| s.end_utc_ms.as_i64()).max();
+    let covers_after_persisted =
+        last_persisted_end.is_none_or(|p_end| live_hb > p_end || live_start >= p_end);
+    if !covers_after_persisted {
+        return (
+            current_label,
+            current_status,
+            segment_duration_ms,
+            today_total_ms,
+        );
+    }
+
+    let mut effective_rules = state.rules.clone();
+    effective_rules.blacklist = state.current_settings().blacklist();
+    let is_blacklisted = live.is_blacklisted
+        || effective_rules.is_blacklisted(
+            live.process_name.as_deref(),
+            live.title.as_deref().unwrap_or(""),
+        );
+
+    if is_blacklisted {
+        current_label = "仅计时（黑名单）".to_string();
+        current_status = "blacklisted".to_string();
+    } else {
+        let title_redacted = live.title.as_ref().map(|t| Redacted::new(t.clone()));
+        let ctx = extract_context(live.process_name.as_deref(), title_redacted.as_ref(), None);
+        let decision = classify_activity(&ctx, plans, todos, rule_cache, &state.rules);
+        current_label = match &decision.kind {
+            MatchKind::Plan { plan_name, .. } => plan_name.clone(),
+            MatchKind::CategoryOnly { category, .. } => category.clone(),
+            MatchKind::Unidentified => "待归类时间".to_string(),
+        };
+        current_status = "tentative".to_string();
+    }
+
+    segment_duration_ms = u64::try_from(live_hb.saturating_sub(live_start)).unwrap_or(0);
+    let unpersisted_start = live_start
+        .max(day_start.as_i64())
+        .max(last_persisted_end.unwrap_or(day_start.as_i64()));
+    let clipped_end = live_hb.min(day_end.as_i64());
+    let added_today_ms = u64::try_from(clipped_end.saturating_sub(unpersisted_start)).unwrap_or(0);
+    today_total_ms = today_total_ms.saturating_add(added_today_ms);
+
+    (
+        current_label,
+        current_status,
+        segment_duration_ms,
+        today_total_ms,
+    )
+}
+
+fn retention_cutoff_utc_ms(today: NaiveDate, retention_days: u32) -> Result<UtcMs, String> {
+    let cutoff_date = today
+        .checked_sub_days(Days::new(u64::from(retention_days)))
+        .ok_or_else(|| "retention cutoff date overflow".to_string())?;
+    ledger_days::midnight(cutoff_date)
+}
+
+fn materialize_and_purge_at_cutoff(
+    db_path: &Path,
+    rules: &RulesConfig,
+    retention_days: u32,
+    cutoff_utc_ms: UtcMs,
+) -> Result<usize, String> {
+    if retention_days == 0 {
+        return Ok(0);
+    }
+    let storage = Storage::open(db_path).map_err(|e| format!("open db failed: {e}"))?;
+    let segments = storage
+        .query_segments_between(UtcMs(i64::MIN), cutoff_utc_ms)
+        .map_err(|e| format!("query expired segments: {e}"))?;
+
+    if !segments.is_empty() {
+        let plans_raw = storage
+            .list_plans(false)
+            .map_err(|e| format!("list plans: {e}"))?;
+        let todos_raw = storage
+            .list_todos()
+            .map_err(|e| format!("list todos: {e}"))?;
+        let rule_cache = storage
+            .load_rule_cache()
+            .map_err(|e| format!("load rule cache: {e}"))?;
+        let corrections = storage
+            .list_user_corrections()
+            .map_err(|e| format!("list corrections: {e}"))?;
+        let core_todos: Vec<Todo> = todos_raw
+            .iter()
+            .map(|t| Todo {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                due_date: t.due_date.clone(),
+                plan_id: t.plan_id.clone(),
+                completed: t.completed,
+            })
+            .collect();
+        let inputs = ledger_days::AttributionInputs {
+            plans: &plans_raw,
+            todos: &core_todos,
+            cache: &rule_cache,
+            rules,
+            corrections: &corrections,
+        };
+        let existing_dates: HashSet<String> = storage
+            .query_daily_plan_totals_between("0000-01-01", "9999-12-31")
+            .map_err(|e| format!("query existing daily plan totals: {e}"))?
+            .into_iter()
+            .map(|row| row.date_iso)
+            .collect();
+
+        let days = ledger_days::split_days(&segments, i64::MIN, cutoff_utc_ms.as_i64())?;
+        let mut rows_to_upsert = Vec::new();
+        for (date, day) in days {
+            let date_iso = date.format("%Y-%m-%d").to_string();
+            let has_unpurged_titles = day
+                .segments
+                .iter()
+                .any(|s| !s.is_idle && !s.is_blacklisted && s.title.is_some());
+            if existing_dates.contains(&date_iso) && !has_unpurged_titles {
+                continue;
+            }
+            let mut by_bucket: BTreeMap<String, u64> = BTreeMap::new();
+            for bb in inputs.settle(&day) {
+                if bb.block.merge_reason == "idle_block" {
+                    continue;
+                }
+                for attr in bb.attributions {
+                    if attr.duration_ms == 0 {
+                        continue;
+                    }
+                    let bucket_id = if attr.plan_id == "category:未识别" {
+                        "unidentified".to_string()
+                    } else {
+                        attr.plan_id
+                    };
+                    *by_bucket.entry(bucket_id).or_insert(0) += attr.duration_ms;
+                }
+            }
+            for (plan_id, duration_ms) in by_bucket {
+                rows_to_upsert.push(DailyPlanTotalRow {
+                    date_iso: date_iso.clone(),
+                    plan_id,
+                    duration_ms,
+                });
+            }
+        }
+        storage
+            .upsert_daily_plan_totals(&rows_to_upsert)
+            .map_err(|e| format!("upsert daily plan totals: {e}"))?;
+    }
+
+    storage
+        .purge_expired_details(retention_days, cutoff_utc_ms)
+        .map_err(|e| format!("purge expired details: {e}"))
+}
+
+fn materialize_and_purge_for_date(
+    db_path: &Path,
+    rules: &RulesConfig,
+    retention_days: u32,
+    today: NaiveDate,
+) -> Result<usize, String> {
+    if retention_days == 0 {
+        return Ok(0);
+    }
+    let cutoff_utc_ms = retention_cutoff_utc_ms(today, retention_days)?;
+    materialize_and_purge_at_cutoff(db_path, rules, retention_days, cutoff_utc_ms)
 }
 
 fn position_widget_for_mode(win: &WebviewWindow, mode: &str, width: f64, height: f64) {
@@ -886,7 +1159,7 @@ fn update_privacy_settings(
     state: &DesktopState,
     partial: PrivacySettingsPatch,
 ) -> Result<(), String> {
-    {
+    let retention_to_purge = {
         let mut saved = state
             .settings
             .lock()
@@ -917,14 +1190,26 @@ fn update_privacy_settings(
             guard.retention_days = v;
         }
         let json = serde_json::to_vec_pretty(&guard).map_err(|e| e.to_string())?;
-        let pending = state.settings_path.with_extension("tmp");
-        std::fs::write(&pending, json).map_err(|e| e.to_string())?;
-        std::fs::rename(pending, &state.settings_path).map_err(|e| e.to_string())?;
+        atomic_write_file(&state.settings_path, &json)?;
         let blacklist = guard.blacklist();
         if blacklist != saved.blacklist() {
             state.blacklist.send_replace(blacklist);
         }
+        let new_retention = guard.retention_days;
         *saved = guard;
+        if partial.retention_days.is_some() && new_retention > 0 {
+            Some(new_retention)
+        } else {
+            None
+        }
+    };
+    if let Some(retention_days) = retention_to_purge {
+        materialize_and_purge_for_date(
+            &state.db_path,
+            &state.rules,
+            retention_days,
+            Local::now().date_naive(),
+        )?;
     }
     Ok(())
 }
@@ -1125,6 +1410,7 @@ fn spawn_background_collector(
     db_path: PathBuf,
     rules: RulesConfig,
     blacklist: tokio::sync::watch::Receiver<BlacklistSettings>,
+    live_state_tx: tokio::sync::watch::Sender<Option<LiveActivityState>>,
 ) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -1159,7 +1445,8 @@ fn spawn_background_collector(
             let engine = CoreEngine::new(rules);
             let probe = Arc::new(DesktopIdleProbe(WinIdleProbe::new()));
             let runtime = Runtime::with_idle_probe(engine, storage, probe, tx)
-                .with_blacklist_updates(blacklist);
+                .with_blacklist_updates(blacklist)
+                .with_live_state_sender(live_state_tx);
             if let Err(err) = runtime.run(rx).await {
                 warn!(%err, "DriftGuard runtime actor exited with error");
             }
@@ -1207,10 +1494,13 @@ pub fn run() {
     let mut collector_rules = rules.clone();
     collector_rules.blacklist = settings.blacklist();
     let (blacklist, updates) = tokio::sync::watch::channel(collector_rules.blacklist.clone());
-    spawn_background_collector(db_path.clone(), collector_rules, updates);
+    let (live_state_tx, live_state_rx) =
+        tokio::sync::watch::channel::<Option<LiveActivityState>>(None);
+    spawn_background_collector(db_path.clone(), collector_rules, updates, live_state_tx);
 
     let state = DesktopState {
         blacklist,
+        live_state: live_state_rx,
         history: Mutex::default(),
         db_path,
         settings_path,
@@ -1339,6 +1629,23 @@ pub fn run() {
                         toggle_widget_visibility(app_handle);
                     }
                 });
+
+            // Materialize expired history into daily_plan_totals before purging raw/title details.
+            let purge_handle = handle.clone();
+            std::thread::spawn(move || {
+                let st = purge_handle.state::<DesktopState>();
+                let retention_days = st.current_settings().retention_days;
+                if retention_days > 0 {
+                    if let Err(err) = materialize_and_purge_for_date(
+                        &st.db_path,
+                        &st.rules,
+                        retention_days,
+                        Local::now().date_naive(),
+                    ) {
+                        warn!(%err, "failed to materialize and purge expired details on startup");
+                    }
+                }
+            });
 
             // Auto-hide widget during exclusive fullscreen apps/games/presentations
             spawn_fullscreen_watcher(

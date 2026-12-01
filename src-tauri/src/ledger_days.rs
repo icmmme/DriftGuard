@@ -3,8 +3,8 @@ use dg_core::{
     apply_user_corrections, build_blocks_and_attributions, BlockConfig, BuiltBlock, MonoMs, Plan,
     RuleCache, RulesConfig, Segment, Todo, UserCorrection, UtcMs,
 };
-use dg_storage::Storage;
-use std::collections::BTreeMap;
+use dg_storage::{DailyPlanTotalRow, Storage};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn midnight(date: NaiveDate) -> Result<UtcMs, String> {
     // In some time zones a forward transition skips local midnight.
@@ -119,9 +119,17 @@ impl AttributionInputs<'_> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct HistorySignature {
+    before_utc_ms: i64,
+    revision: (i64, i64),
+    context_json: String,
+    materialized: Vec<DailyPlanTotalRow>,
+}
+
 #[derive(Default)]
 pub struct History {
-    signature: Option<(i64, (i64, i64), String)>,
+    signature: Option<HistorySignature>,
     pub totals: BTreeMap<String, u64>,
     pub days: BTreeMap<NaiveDate, (u64, BTreeMap<String, u64>)>,
 }
@@ -134,6 +142,19 @@ impl History {
         inputs: &AttributionInputs<'_>,
     ) -> Result<(), String> {
         let version = db.history_revision(before).map_err(|e| e.to_string())?;
+        let raw_materialized = db
+            .query_daily_plan_totals_between("0000-01-01", "9999-12-31")
+            .map_err(|e| e.to_string())?;
+        let mut materialized = Vec::new();
+        for row in raw_materialized {
+            let Ok(date) = NaiveDate::parse_from_str(&row.date_iso, "%Y-%m-%d") else {
+                continue;
+            };
+            let next_day = date.checked_add_days(Days::new(1)).ok_or("date overflow")?;
+            if midnight(next_day)?.0 <= before.0 {
+                materialized.push(row);
+            }
+        }
         let context = serde_json::to_string(&(
             inputs.plans,
             inputs.todos,
@@ -142,32 +163,72 @@ impl History {
             inputs.rules,
         ))
         .map_err(|e| e.to_string())?;
-        let signature = (before.0, version, context);
+        let signature = HistorySignature {
+            before_utc_ms: before.0,
+            revision: version,
+            context_json: context,
+            materialized: materialized.clone(),
+        };
         if self.signature.as_ref() == Some(&signature) {
             return Ok(());
         }
+
+        let mut mat_by_day: BTreeMap<NaiveDate, Vec<DailyPlanTotalRow>> = BTreeMap::new();
+        for row in materialized {
+            if let Ok(date) = NaiveDate::parse_from_str(&row.date_iso, "%Y-%m-%d") {
+                mat_by_day.entry(date).or_default().push(row);
+            }
+        }
+
         let segments = db
             .query_segments_between(UtcMs(i64::MIN), before)
             .map_err(|e| e.to_string())?;
         let days = split_days(&segments, i64::MIN, before.0)?;
+        let all_dates: BTreeSet<NaiveDate> = days
+            .keys()
+            .copied()
+            .chain(mat_by_day.keys().copied())
+            .collect();
+
         self.days.clear();
         self.totals.clear();
-        for (date, day) in days {
-            let mut total = 0;
-            let mut plans = BTreeMap::new();
-            for block in inputs.settle(&day) {
-                if block.block.merge_reason == "idle_block" {
-                    continue;
-                }
-                total += block.duration_ms();
-                for a in block.attributions {
-                    if inputs.plans.iter().any(|p| p.id == a.plan_id) {
-                        *self.totals.entry(a.plan_id.clone()).or_default() += a.duration_ms;
-                        *plans.entry(a.plan_id).or_default() += a.duration_ms;
+        for date in all_dates {
+            let mut settled_total = 0_u64;
+            let mut settled_plans = BTreeMap::new();
+            if let Some(day) = days.get(&date) {
+                for block in inputs.settle(day) {
+                    if block.block.merge_reason == "idle_block" {
+                        continue;
+                    }
+                    settled_total = settled_total.saturating_add(block.duration_ms());
+                    for a in block.attributions {
+                        if inputs.plans.iter().any(|p| p.id == a.plan_id) {
+                            *settled_plans.entry(a.plan_id).or_default() += a.duration_ms;
+                        }
                     }
                 }
             }
-            self.days.insert(date, (total, plans));
+
+            if let Some(mat_rows) = mat_by_day.get(&date) {
+                let mut mat_total = 0_u64;
+                let mut mat_plans = BTreeMap::new();
+                for row in mat_rows {
+                    mat_total = mat_total.saturating_add(row.duration_ms);
+                    if inputs.plans.iter().any(|p| p.id == row.plan_id) {
+                        *mat_plans.entry(row.plan_id.clone()).or_default() += row.duration_ms;
+                    }
+                }
+                let day_total = settled_total.max(mat_total);
+                for (plan_id, ms) in &mat_plans {
+                    *self.totals.entry(plan_id.clone()).or_default() += *ms;
+                }
+                self.days.insert(date, (day_total, mat_plans));
+            } else {
+                for (plan_id, ms) in &settled_plans {
+                    *self.totals.entry(plan_id.clone()).or_default() += *ms;
+                }
+                self.days.insert(date, (settled_total, settled_plans));
+            }
         }
         self.signature = Some(signature);
         Ok(())
