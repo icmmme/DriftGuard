@@ -31,6 +31,7 @@ use tauri::{
     WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -1056,6 +1057,70 @@ async fn hide_main_panel(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct UpdateInfoDto {
+    available: bool,
+    current_version: String,
+    version: Option<String>,
+    body: Option<String>,
+    date: Option<String>,
+}
+
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<UpdateInfoDto, String> {
+    let current_version = app.package_info().version.to_string();
+    let updater = app
+        .updater()
+        .map_err(|e| format!("初始化更新器失败: {e}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| format!("检查更新失败: {e}"))?;
+
+    match update {
+        Some(u) => Ok(UpdateInfoDto {
+            available: true,
+            current_version,
+            version: Some(u.version.clone()),
+            body: u.body.clone(),
+            date: u.date.map(|d| d.to_string()),
+        }),
+        None => Ok(UpdateInfoDto {
+            available: false,
+            current_version,
+            version: None,
+            body: None,
+            date: None,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<bool, String> {
+    let updater = app
+        .updater()
+        .map_err(|e| format!("初始化更新器失败: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("检查更新失败: {e}"))?
+    else {
+        return Ok(false);
+    };
+
+    update
+        .download_and_install(|_chunk, _total| {}, || {})
+        .await
+        .map_err(|e| format!("下载或安装更新失败: {e}"))?;
+
+    app.restart();
+}
+
 fn spawn_background_collector(
     db_path: PathBuf,
     rules: RulesConfig,
@@ -1159,6 +1224,7 @@ pub fn run() {
 
     let res = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1302,6 +1368,9 @@ pub fn run() {
             minimize_main_panel,
             toggle_maximize_main_panel,
             hide_main_panel,
+            get_app_version,
+            check_for_update,
+            install_update,
         ])
         .run(tauri::generate_context!());
 

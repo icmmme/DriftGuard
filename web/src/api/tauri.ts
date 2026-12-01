@@ -25,6 +25,14 @@ export async function tauriInvoke<T>(
   return internals.invoke<T>(cmd, args);
 }
 
+export interface UpdateInfo {
+  available: boolean;
+  current_version: string;
+  version: string | null;
+  body: string | null;
+  date: string | null;
+}
+
 export const desktopApi = {
   isDesktop: isTauriRuntime,
 
@@ -80,5 +88,28 @@ export const desktopApi = {
   async hideMain(): Promise<void> {
     if (!isTauriRuntime()) return;
     await tauriInvoke<void>("hide_main_panel");
+  },
+
+  async getAppVersion(): Promise<string> {
+    if (!isTauriRuntime()) return "0.1.0";
+    return await tauriInvoke<string>("get_app_version");
+  },
+
+  async checkForUpdate(): Promise<UpdateInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        available: false,
+        current_version: "0.1.0",
+        version: null,
+        body: null,
+        date: null,
+      };
+    }
+    return await tauriInvoke<UpdateInfo>("check_for_update");
+  },
+
+  async installUpdate(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return await tauriInvoke<boolean>("install_update");
   },
 };

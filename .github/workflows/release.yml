@@ -1,83 +1,54 @@
-name: Release Windows Portable
+name: Release Koma
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
-        default: "v0.1.0"
 
 permissions:
   contents: write
 
 jobs:
-  build-windows:
+  publish-tauri:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
           version: 10
 
-      - name: Install Rust stable
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/package.json
+
+      - name: Install frontend dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo dependencies
+      - name: Rust cache
         uses: Swatinem/rust-cache@v2
-
-      - name: Build frontend
-        shell: pwsh
-        run: |
-          pnpm --dir web install --frozen-lockfile
-          pnpm --dir web run build
-
-      - name: Build DriftGuard desktop release binary
-        shell: pwsh
-        run: cargo build --release -p driftguard-desktop --features custom-protocol
-
-      - name: Package portable zip and standalone exe
-        shell: pwsh
-        run: |
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          $stage = "release/DriftGuard-$tag-win-x64-portable"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/driftguard-desktop.exe" "$stage/DriftGuard.exe"
-          Copy-Item "target/release/driftguard-desktop.exe" "release/DriftGuard.exe"
-          Copy-Item -Recurse "browser-ext" "$stage/browser-ext"
-          @(
-            "DriftGuard — 做过的事，连成一天。"
-            ""
-            "【开箱即用】"
-            "1. 直接双击 DriftGuard.exe 即可运行，无需安装向导，也不需要提前配置 API Key。"
-            "2. 首次启动会在桌面显示常驻浮窗（可按住任意空白处拖动位置），右键系统托盘或点击浮窗可打开主面板、切换 13 套皮肤与 4 种停靠形态。"
-            "3. 全局快捷键：Alt + D（显示/隐藏浮窗）。"
-            "4. 数据默认保存于：%LOCALAPPDATA%\DriftGuard\driftguard.db（卸载直接删除本目录即可）。"
-            "5. 若首次运行出现 Windows SmartScreen 提示，点击「更多信息 -> 仍要运行」即可。"
-            ""
-            "【可选：浏览器扩展】"
-            "browser-ext 目录包含 Chrome / Edge 本地扩展，仅向 127.0.0.1 补充当前标签页域名线索，不用也可完全忽略。"
-          ) | Set-Content -Encoding UTF8 "$stage/使用说明.txt"
-          Compress-Archive -Path "$stage/*" -DestinationPath "release/DriftGuard-$tag-win-x64-portable.zip" -Force
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: DriftGuard ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
-          files: |
-            release/DriftGuard.exe
-            release/DriftGuard-${{ env.RELEASE_TAG }}-win-x64-portable.zip
+          workspaces: .
+
+      - name: Build and publish Tauri release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Koma v__VERSION__"
+          releaseBody: "查看更新说明，Koma 客户端支持在「偏好设置 → 版本与更新」中一键自动更新。"
+          releaseDraft: false
+          prerelease: false
+          args: --features custom-protocol

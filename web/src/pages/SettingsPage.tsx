@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { ChevronDown, ChevronRight, Plus, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ChevronDown, ChevronRight, Plus, RefreshCw, X } from "lucide-react";
+import { desktopApi, type UpdateInfo } from "../api/tauri";
 import type { DesktopDockMode } from "../components/widgets/types";
 import type {
   OutboundLogDto,
@@ -82,6 +83,42 @@ export function SettingsPage({
   const [showMoreIgnore, setShowMoreIgnore] = useState(false);
   const [showOutboundAudit, setShowOutboundAudit] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [updateState, setUpdateState] = useState<
+    "idle" | "checking" | "up_to_date" | "available" | "installing" | "error"
+  >("idle");
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void desktopApi.getAppVersion().then(setAppVersion).catch(() => {});
+  }, []);
+
+  const handleCheckUpdate = async () => {
+    setUpdateState("checking");
+    setUpdateError(null);
+    try {
+      const info = await desktopApi.checkForUpdate();
+      setAppVersion(info.current_version);
+      setUpdateInfo(info);
+      setUpdateState(info.available ? "available" : "up_to_date");
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+      setUpdateState("error");
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setUpdateState("installing");
+    setUpdateError(null);
+    try {
+      await desktopApi.installUpdate();
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+      setUpdateState("error");
+    }
+  };
 
   const isSwitchOn = (item: (typeof IGNORE_SWITCHES)[number]) =>
     item.processes.every((p) => settings.blacklist_processes.includes(p)) &&
@@ -367,6 +404,56 @@ export function SettingsPage({
                   <Plus size={14} />
                 </button>
               </form>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Group 4: Version & Built-in Updates */}
+      <section className="stg-group">
+        <div className="stg-group-title">版本与更新</div>
+        <div className="stg-box">
+          <div className="stg-row">
+            <div className="stg-row-text">
+              <strong>当前版本 v{appVersion}</strong>
+              <span>
+                {updateState === "checking" && "正在检查新版本…"}
+                {updateState === "up_to_date" && "当前已是最新版本"}
+                {updateState === "available" &&
+                  `发现新版本 v${updateInfo?.version ?? ""}，支持应用内一键下载并重启更新`}
+                {updateState === "installing" && "正在下载并安装更新，完成后将自动重启…"}
+                {updateState === "error" && (updateError ?? "检查更新失败，请稍后重试")}
+                {updateState === "idle" && "从 GitHub Releases 检查并自动更新本地客户端"}
+              </span>
+            </div>
+
+            {updateState === "available" ? (
+              <button
+                type="button"
+                className="arc-btn-primary"
+                onClick={() => void handleInstallUpdate()}
+              >
+                立即更新
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="arc-btn-ghost"
+                disabled={updateState === "checking" || updateState === "installing"}
+                onClick={() => void handleCheckUpdate()}
+              >
+                <RefreshCw size={13} />
+                <span>{updateState === "checking" ? "检查中…" : "检查更新"}</span>
+              </button>
+            )}
+          </div>
+
+          {updateState === "available" && updateInfo?.body && (
+            <div className="stg-row stg-row-sub">
+              <div className="stg-row-text">
+                <strong>更新说明</strong>
+                <span>{updateInfo.body}</span>
+              </div>
             </div>
           )}
         </div>

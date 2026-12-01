@@ -31,12 +31,21 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico",
       "icons/icon.png"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY1Njk5OTIxMDNFNEMzMEIKUldRTHcrUURJWmxwOVFidnRCbTQwZVhwcGpSNUpUeGxaTGVjMSs5N0gyb2c2bllHR091QU91V0kK",
+      "endpoints": [
+        "https://github.com/icmmme/DriftGuard/releases/latest/download/latest.json"
+      ]
+    }
   }
 }
