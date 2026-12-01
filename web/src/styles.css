@@ -3363,17 +3363,25 @@ button.dg-row.is-unknown:hover {
 }
 
 .ed-flow-bar {
+  position: relative;
   height: 14px;
   border-radius: 999px;
   background: var(--arc-line);
-  padding: 2px;
-  display: flex;
-  gap: 3px;
+  overflow: hidden;
+}
+
+.ed-flow-empty {
+  position: absolute;
+  inset: 2px;
+  border-radius: 999px;
+  opacity: 0.25;
 }
 
 .ed-flow-seg {
-  display: block;
-  height: 100%;
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  min-width: 3px;
   border-radius: 999px;
   cursor: pointer;
   transition: transform 150ms ease, opacity 150ms ease;
@@ -3381,6 +3389,11 @@ button.dg-row.is-unknown:hover {
 
 .ed-flow-seg:hover {
   transform: scaleY(1.18);
+  z-index: 2;
+}
+
+.ed-flow-seg.is-dimmed {
+  opacity: 0.24;
 }
 
 .ed-flow-seg.tone-p0 {
@@ -3392,19 +3405,35 @@ button.dg-row.is-unknown:hover {
 .ed-flow-seg.tone-p2 {
   background: #f59e0b;
 }
-.ed-flow-seg.tone-routine,
-.ed-flow-seg.tone-unknown,
-.ed-flow-seg.tone-private {
+.ed-flow-seg.tone-routine {
   background: var(--arc-side-muted);
-  opacity: 0.35;
+  opacity: 0.45;
+}
+.ed-flow-seg.tone-routine.is-dimmed {
+  opacity: 0.16;
 }
 
 .ed-ruler {
-  display: flex;
-  justify-content: space-between;
+  position: relative;
+  height: 16px;
   font-size: 10.5px;
   color: var(--arc-page-muted);
   font-variant-numeric: tabular-nums;
+}
+
+.ed-ruler-tick {
+  position: absolute;
+  top: 0;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+.ed-ruler-tick.is-start {
+  transform: none;
+}
+
+.ed-ruler-tick.is-end {
+  transform: translateX(-100%);
 }
 
 .ed-list-head {
@@ -3486,6 +3515,30 @@ button.dg-row.is-unknown:hover {
 .ed-row:hover,
 .ed-row.is-selected {
   background: var(--arc-row-hover);
+}
+
+.ed-row-parent {
+  cursor: pointer;
+}
+
+.ed-row-chevron {
+  color: var(--arc-page-muted);
+  flex-shrink: 0;
+}
+
+.ed-sub-rows {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 6px;
+}
+
+.ed-sub-row {
+  padding: 9px 8px 9px 28px;
+}
+
+.ed-sub-row .ed-row-app {
+  font-size: 13px;
+  font-weight: 400;
 }
 
 .ed-dot {

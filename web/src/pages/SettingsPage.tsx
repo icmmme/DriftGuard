@@ -229,53 +229,55 @@ export function SettingsPage({
           </div>
 
           {settings.outbound_level !== "local_only" && (
+            <form
+              className="stg-sub-drawer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitModel();
+              }}
+            >
+              <input
+                type="text"
+                className="arc-input"
+                placeholder="兼容接口地址 (Base URL)"
+                value={textBaseUrl}
+                onChange={(e) => setTextBaseUrl(e.target.value)}
+              />
+              <input
+                type="text"
+                className="arc-input"
+                placeholder="文本模型名称"
+                value={textModel}
+                onChange={(e) => setTextModel(e.target.value)}
+              />
+              <button type="submit" className="arc-btn-ghost">
+                {savedToast ? "已保存 ✓" : "保存"}
+              </button>
+
+              {settings.outbound_level === "allow_screenshots" && (
+                <>
+                  <input
+                    type="text"
+                    className="arc-input"
+                    placeholder="视觉接口地址（选填）"
+                    value={visionBaseUrl}
+                    onChange={(e) => setVisionBaseUrl(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="arc-input"
+                    placeholder="视觉模型名称（选填）"
+                    value={visionModel}
+                    onChange={(e) => setVisionModel(e.target.value)}
+                  />
+                  <span />
+                </>
+              )}
+            </form>
+          )}
+
+          {(settings.outbound_level !== "local_only" || outboundLogs.length > 0) && (
             <>
-              <form
-                className="stg-sub-drawer"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  commitModel();
-                }}
-              >
-                <input
-                  type="text"
-                  className="arc-input"
-                  placeholder="兼容接口地址 (Base URL)"
-                  value={textBaseUrl}
-                  onChange={(e) => setTextBaseUrl(e.target.value)}
-                />
-                <input
-                  type="text"
-                  className="arc-input"
-                  placeholder="文本模型名称"
-                  value={textModel}
-                  onChange={(e) => setTextModel(e.target.value)}
-                />
-                <button type="submit" className="arc-btn-ghost">
-                  {savedToast ? "已保存 ✓" : "保存"}
-                </button>
-
-                {settings.outbound_level === "allow_screenshots" && (
-                  <>
-                    <input
-                      type="text"
-                      className="arc-input"
-                      placeholder="视觉接口地址（选填）"
-                      value={visionBaseUrl}
-                      onChange={(e) => setVisionBaseUrl(e.target.value)}
-                    />
-                    <input
-                      type="text"
-                      className="arc-input"
-                      placeholder="视觉模型名称（选填）"
-                      value={visionModel}
-                      onChange={(e) => setVisionModel(e.target.value)}
-                    />
-                    <span />
-                  </>
-                )}
-              </form>
-
               <div className="stg-row stg-row-sub">
                 <button
                   type="button"

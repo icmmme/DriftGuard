@@ -16,6 +16,7 @@ interface TodayPageProps {
   heatmap: HeatmapDayDto[];
   outboundLogs: OutboundLogDto[];
   filterPlanId: string | null;
+  onSelectFilter: (planId: string | null) => void;
   onClearFilter: () => void;
   onCorrectBlock: (blockKey: string | string[], planId: string) => void;
 }

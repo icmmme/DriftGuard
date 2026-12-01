@@ -3,7 +3,12 @@ import { Copy, Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
 import { bridge } from "./api/bridge";
 import { desktopApi } from "./api/tauri";
 import { BrandMark } from "./components/BrandMark";
-import { isRoutineCategory, minutes, routineLabel } from "./components/ledger/tone";
+import {
+  FILTER_BLACKLISTED,
+  FILTER_ROUTINE,
+  FILTER_UNIDENTIFIED,
+  minutes,
+} from "./components/ledger/tone";
 import { DesktopWidgetWindow } from "./components/widgets/DesktopWidgetWindow";
 import { KomaGlanceWidget } from "./components/widgets/KomaGlanceWidget";
 import {
@@ -157,14 +162,11 @@ export function App() {
   const planItems = snapshot.plans
     .filter((p) => p.today_ms > 0)
     .sort((a, b) => b.today_ms - a.today_ms);
-  const routineMs = Object.entries(snapshot.summary.by_category)
-    .filter(([name, ms]) => ms > 0 && isRoutineCategory(name, snapshot.plans))
-    .reduce((acc, [, ms]) => acc + ms, 0);
-  const topRoutineName = Object.entries(snapshot.summary.by_category)
-    .filter(([name, ms]) => ms > 0 && isRoutineCategory(name, snapshot.plans))
-    .sort((a, b) => b[1] - a[1])[0]?.[0];
+  const planTotalMs = snapshot.plans.reduce((acc, p) => acc + p.today_ms, 0);
+  const routineMs = Math.max(0, snapshot.summary.identified_ms - planTotalMs);
+  const unidentifiedMs = snapshot.summary.unidentified_ms;
+  const blacklistedMs = snapshot.summary.blacklisted_ms;
 
-  const totalMins = minutes(snapshot.summary.total_ms);
   const fmtShort = (ms: number) => {
     const m = minutes(ms);
     const h = Math.floor(m / 60);
@@ -252,7 +254,7 @@ export function App() {
               }}
             >
               <span>All</span>
-              <span className="koma-side-val tabular-nums">{fmtShort(totalMins * 60_000)}</span>
+              <span className="koma-side-val tabular-nums">{fmtShort(snapshot.summary.total_ms)}</span>
             </button>
 
             {planItems.map((p) => (
@@ -273,14 +275,42 @@ export function App() {
             {routineMs > 0 && (
               <button
                 type="button"
-                className={`koma-side-tab${activeTab === "today" && filterPlanId === "__routine__" ? " on" : ""}`}
+                className={`koma-side-tab${activeTab === "today" && filterPlanId === FILTER_ROUTINE ? " on" : ""}`}
                 onClick={() => {
-                  setFilterPlanId("__routine__");
+                  setFilterPlanId(FILTER_ROUTINE);
                   setActiveTab("today");
                 }}
               >
-                <span>{planItems.length === 0 && topRoutineName ? routineLabel(topRoutineName) : "日常活动"}</span>
+                <span>日常活动</span>
                 <span className="koma-side-val tabular-nums">{fmtShort(routineMs)}</span>
+              </button>
+            )}
+
+            {unidentifiedMs > 0 && (
+              <button
+                type="button"
+                className={`koma-side-tab${activeTab === "today" && filterPlanId === FILTER_UNIDENTIFIED ? " on" : ""}`}
+                onClick={() => {
+                  setFilterPlanId(FILTER_UNIDENTIFIED);
+                  setActiveTab("today");
+                }}
+              >
+                <span>待归类</span>
+                <span className="koma-side-val tabular-nums">{fmtShort(unidentifiedMs)}</span>
+              </button>
+            )}
+
+            {blacklistedMs > 0 && (
+              <button
+                type="button"
+                className={`koma-side-tab${activeTab === "today" && filterPlanId === FILTER_BLACKLISTED ? " on" : ""}`}
+                onClick={() => {
+                  setFilterPlanId(FILTER_BLACKLISTED);
+                  setActiveTab("today");
+                }}
+              >
+                <span>仅计时</span>
+                <span className="koma-side-val tabular-nums">{fmtShort(blacklistedMs)}</span>
               </button>
             )}
           </div>
@@ -346,6 +376,7 @@ export function App() {
                 heatmap={snapshot.heatmap}
                 outboundLogs={snapshot.outbound_logs}
                 filterPlanId={filterPlanId}
+                onSelectFilter={setFilterPlanId}
                 onClearFilter={() => setFilterPlanId(null)}
                 onCorrectBlock={handleCorrectBlock}
               />
