@@ -548,12 +548,33 @@ function createInitialSnapshot(): AppSnapshot {
 }
 
 let state: AppSnapshot = createInitialSnapshot();
+let mockDarkroomUntilMs = 0;
 
 function cloneState(): AppSnapshot {
-  return structuredClone(state);
+  const copy = structuredClone(state);
+  const rem = Math.max(0, mockDarkroomUntilMs - Date.now());
+  copy.widget.darkroom_remaining_ms = rem;
+  if (rem > 0) {
+    copy.widget.current_status = "blacklisted";
+    copy.widget.current_label = "暗房仅计时";
+  }
+  return copy;
 }
 
 export const bridge = {
+  async setDarkroomTimer(minutes: number): Promise<number> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<number>("set_darkroom_timer", { minutes });
+    }
+    if (minutes <= 0) {
+      mockDarkroomUntilMs = 0;
+      return 0;
+    }
+    const dur = minutes * 60_000;
+    mockDarkroomUntilMs = Date.now() + dur;
+    return dur;
+  },
+
   async getSnapshot(): Promise<AppSnapshot> {
     if (isTauriRuntime()) {
       return tauriInvoke<AppSnapshot>("get_app_snapshot");
@@ -612,14 +633,84 @@ export const bridge = {
     return cloneState();
   },
 
+  async updatePlan(input: {
+    id: string;
+    name: string;
+    description: string;
+    repos: string[];
+    domains: string[];
+    keywords: string[];
+  }): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("update_plan", { input });
+    }
+    const nextName = input.name.trim();
+    state.plans = state.plans.map((p) =>
+      p.id === input.id
+        ? {
+            ...p,
+            name: nextName,
+            description: input.description.trim(),
+            repos: input.repos,
+            domains: input.domains,
+            keywords: input.keywords,
+          }
+        : p
+    );
+    state.blocks = state.blocks.map((b) => ({
+      ...b,
+      attributions: b.attributions.map((a) =>
+        a.plan_id === input.id ? { ...a, plan_name: nextName } : a
+      ),
+    }));
+    state = recomputeMockSnapshot(state);
+    return cloneState();
+  },
+
+  async deletePlan(planId: string): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("delete_plan", { planId });
+    }
+    state.plans = state.plans.filter((p) => p.id !== planId);
+    state.rule_cache = state.rule_cache.filter((r) => r.plan_id !== planId);
+    state.todos = state.todos.map((t) =>
+      t.plan_id === planId ? { ...t, plan_id: null } : t
+    );
+    state.blocks = state.blocks.map((b) => {
+      if (b.is_blacklisted || b.is_idle) return b;
+      const primary = b.attributions[0];
+      if (!primary || primary.plan_id !== planId) return b;
+      return {
+        ...b,
+        unidentified: true,
+        attributions: [
+          {
+            plan_id: "unidentified",
+            plan_name: "待归类时间",
+            duration_ms: b.duration_ms,
+            status: "tentative",
+            source: "lexical_match",
+            confidence: 0.42,
+            evidence: "关联目标已删除，等待重新确认",
+          },
+        ],
+      };
+    });
+    state = recomputeMockSnapshot(state);
+    return cloneState();
+  },
+
   async submitCorrection(blockKey: string | string[], planId: string): Promise<AppSnapshot> {
     const keys = new Set(Array.isArray(blockKey) ? blockKey : [blockKey]);
     if (isTauriRuntime()) {
       return tauriInvoke<AppSnapshot>("submit_correction", { blockKeys: [...keys], planId });
     }
     const targetPlan = state.plans.find((p) => p.id === planId);
+    const isUnid = planId === "unidentified";
     const label = targetPlan
       ? targetPlan.name
+      : isUnid
+      ? "待归类时间"
       : planId.startsWith("category:")
       ? planId.slice("category:".length)
       : planId;
@@ -628,20 +719,32 @@ export const bridge = {
       if (!keys.has(b.block_key) || b.is_blacklisted || b.is_idle) return b;
       return {
         ...b,
-        unidentified: false,
+        unidentified: isUnid,
         attributions: [
           {
             plan_id: planId,
             plan_name: label,
             duration_ms: b.duration_ms,
-            status: "final",
-            source: "user_correction",
-            confidence: 1.0,
-            evidence: "用户手动修正归属（已锁定，优先级最高）",
+            status: isUnid ? "tentative" : "final",
+            source: isUnid ? "lexical_match" : "user_correction",
+            confidence: isUnid ? 0.42 : 1.0,
+            evidence: isUnid
+              ? "已退回待归类状态，等待重新确认"
+              : "用户手动修正归属（已锁定，优先级最高）",
           },
         ],
       };
     });
+    state = recomputeMockSnapshot(state);
+    return cloneState();
+  },
+
+  async deleteBlock(blockKey: string, startUtcMs: number, endUtcMs: number): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>("delete_block", { blockKey, startUtcMs, endUtcMs });
+    }
+    state.blocks = state.blocks.filter((b) => b.block_key !== blockKey);
+    state.activities = state.activities.filter((a) => a.block_key !== blockKey);
     state = recomputeMockSnapshot(state);
     return cloneState();
   },

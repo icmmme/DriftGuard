@@ -32,7 +32,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
     (
         "0004_daily_plan_totals",
-        include_str!("../migrations/0004_daily_plan_totals.sql"),
+        include_str!("../../../migrations/0004_daily_plan_totals.sql"),
     ),
 ];
 
@@ -120,6 +120,180 @@ impl Storage {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Permanently delete a recorded block range (`[start_utc_ms, end_utc_ms)`) from `segment`,
+    /// `raw_event`, and block-level attribution tables, clipping any straddling segments cleanly.
+    pub fn delete_block_range(
+        &mut self,
+        start_utc_ms: UtcMs,
+        end_utc_ms: UtcMs,
+        block_key: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        let del_start = start_utc_ms.as_i64();
+        let del_end = end_utc_ms.as_i64();
+        if del_end <= del_start {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction()?;
+        #[allow(clippy::type_complexity)]
+        let overlapping: Vec<(
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            i32,
+            i32,
+        )> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, start_utc_ms, end_utc_ms, start_mono_ms, end_mono_ms,
+                        process_name, title, category, rule_id, is_blacklisted, is_idle
+                 FROM segment
+                 WHERE end_utc_ms > ?1 AND start_utc_ms < ?2",
+            )?;
+            let rows = stmt.query_map(params![del_start, del_end], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            })?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        };
+
+        let mut affected_segments = 0usize;
+        for (
+            id,
+            seg_start,
+            seg_end,
+            start_mono,
+            end_mono,
+            process_name,
+            title,
+            category,
+            rule_id,
+            is_blacklisted,
+            is_idle,
+        ) in overlapping
+        {
+            if seg_start >= del_start && seg_end <= del_end {
+                let removed = tx.execute("DELETE FROM segment WHERE id = ?1", params![id])?;
+                affected_segments = affected_segments.saturating_add(removed);
+            } else if seg_start < del_start && seg_end > del_end {
+                let left_mono =
+                    interpolate_mono_ms(seg_start, seg_end, start_mono, end_mono, del_start);
+                let right_mono =
+                    interpolate_mono_ms(seg_start, seg_end, start_mono, end_mono, del_end);
+                tx.execute(
+                    "UPDATE segment SET end_utc_ms = ?1, end_mono_ms = ?2 WHERE id = ?3",
+                    params![del_start, left_mono, id],
+                )?;
+                tx.execute(
+                    "INSERT INTO segment (
+                        start_utc_ms, end_utc_ms, start_mono_ms, end_mono_ms,
+                        process_name, title, category, rule_id, is_blacklisted, is_idle
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        del_end,
+                        seg_end,
+                        right_mono,
+                        end_mono,
+                        process_name,
+                        title,
+                        category,
+                        rule_id,
+                        is_blacklisted,
+                        is_idle,
+                    ],
+                )?;
+                affected_segments = affected_segments.saturating_add(1);
+            } else if seg_start < del_start && seg_end > del_start && seg_end <= del_end {
+                let cut_mono =
+                    interpolate_mono_ms(seg_start, seg_end, start_mono, end_mono, del_start);
+                tx.execute(
+                    "UPDATE segment SET end_utc_ms = ?1, end_mono_ms = ?2 WHERE id = ?3",
+                    params![del_start, cut_mono, id],
+                )?;
+                affected_segments = affected_segments.saturating_add(1);
+            } else if seg_start >= del_start && seg_start < del_end && seg_end > del_end {
+                let cut_mono =
+                    interpolate_mono_ms(seg_start, seg_end, start_mono, end_mono, del_end);
+                tx.execute(
+                    "UPDATE segment SET start_utc_ms = ?1, start_mono_ms = ?2 WHERE id = ?3",
+                    params![del_end, cut_mono, id],
+                )?;
+                affected_segments = affected_segments.saturating_add(1);
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM raw_event WHERE utc_ms >= ?1 AND utc_ms < ?2",
+            params![del_start, del_end],
+        )?;
+
+        if let Some(key) = block_key.filter(|k| !k.is_empty()) {
+            tx.execute(
+                "DELETE FROM user_correction WHERE block_key = ?1",
+                params![key],
+            )?;
+            tx.execute(
+                "DELETE FROM auto_attribution WHERE block_key = ?1",
+                params![key],
+            )?;
+            tx.execute("DELETE FROM block WHERE block_key = ?1", params![key])?;
+        }
+
+        tx.commit()?;
+        Ok(affected_segments)
+    }
+
+    /// Delete a goal (`plan`) and clean up dangling references while keeping underlying recorded segments intact.
+    pub fn delete_plan(&mut self, plan_id: &str) -> Result<bool, StorageError> {
+        if plan_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        let removed = tx.execute("DELETE FROM plan WHERE id = ?1", params![plan_id])?;
+        tx.execute(
+            "DELETE FROM rule_cache WHERE plan_id = ?1",
+            params![plan_id],
+        )?;
+        tx.execute(
+            "DELETE FROM user_correction WHERE plan_id = ?1",
+            params![plan_id],
+        )?;
+        tx.execute(
+            "DELETE FROM auto_attribution WHERE plan_id = ?1",
+            params![plan_id],
+        )?;
+        tx.execute(
+            "UPDATE todo SET plan_id = NULL WHERE plan_id = ?1",
+            params![plan_id],
+        )?;
+        tx.execute(
+            "DELETE FROM daily_plan_totals WHERE plan_id = ?1",
+            params![plan_id],
+        )?;
+        tx.commit()?;
+        Ok(removed > 0)
     }
     /// Open (or create) the SQLite database at `path`, configure WAL mode, and run migrations.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
@@ -783,6 +957,27 @@ struct RedactedSegmentRecord<'a> {
     is_idle: bool,
 }
 
+fn interpolate_mono_ms(
+    seg_start: i64,
+    seg_end: i64,
+    start_mono: i64,
+    end_mono: i64,
+    cut_utc: i64,
+) -> i64 {
+    let span_utc = i128::from(seg_end) - i128::from(seg_start);
+    if span_utc <= 0 {
+        return start_mono;
+    }
+    let span_mono = i128::from(end_mono) - i128::from(start_mono);
+    let offset_utc = (i128::from(cut_utc) - i128::from(seg_start)).clamp(0, span_utc);
+    let interpolated = i128::from(start_mono) + (span_mono * offset_utc) / span_utc;
+    let lo = start_mono.min(end_mono);
+    let hi = start_mono.max(end_mono);
+    i64::try_from(interpolated)
+        .unwrap_or(start_mono)
+        .clamp(lo, hi)
+}
+
 fn fnv1a_hex(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -1346,6 +1541,167 @@ mod tests {
 
         drop(storage);
         let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_block_range_removes_target_and_clips_straddling_segments() -> Result<(), StorageError>
+    {
+        let mut storage = Storage::open_in_memory()?;
+
+        // 1. Straddling segment [10_000, 30_000) -> clipped at del_start = 20_000.
+        storage.insert_segment(&Segment {
+            start_utc_ms: UtcMs(10_000),
+            end_utc_ms: UtcMs(30_000),
+            start_mono_ms: MonoMs(1_000),
+            end_mono_ms: MonoMs(21_000),
+            process_name: Some("code.exe".to_string()),
+            title: Some(Redacted::new("left_half".to_string())),
+            category: "开发工具".to_string(),
+            rule_id: None,
+            is_blacklisted: false,
+            is_idle: false,
+        })?;
+        // 2. Contained target segment [30_000, 60_000) -> removed completely.
+        storage.insert_segment(&Segment {
+            start_utc_ms: UtcMs(30_000),
+            end_utc_ms: UtcMs(60_000),
+            start_mono_ms: MonoMs(21_000),
+            end_mono_ms: MonoMs(51_000),
+            process_name: Some("chrome.exe".to_string()),
+            title: Some(Redacted::new("deleted_block".to_string())),
+            category: "浏览器".to_string(),
+            rule_id: None,
+            is_blacklisted: false,
+            is_idle: false,
+        })?;
+        // 3. Neighboring untouched segment [80_000, 120_000).
+        storage.insert_segment(&Segment {
+            start_utc_ms: UtcMs(80_000),
+            end_utc_ms: UtcMs(120_000),
+            start_mono_ms: MonoMs(71_000),
+            end_mono_ms: MonoMs(111_000),
+            process_name: Some("code.exe".to_string()),
+            title: Some(Redacted::new("untouched".to_string())),
+            category: "开发工具".to_string(),
+            rule_id: None,
+            is_blacklisted: false,
+            is_idle: false,
+        })?;
+
+        for (ts, title) in [(15_000, "ev_left"), (35_000, "ev_del"), (90_000, "ev_keep")] {
+            storage.append_raw_event(&RawEvent {
+                utc_ms: UtcMs(ts),
+                mono_ms: MonoMs(u64::try_from(ts).unwrap_or(0)),
+                kind: RawEventKind::ForegroundChanged,
+                process_name: Some("code.exe".to_string()),
+                title: Some(Redacted::new(title.to_string())),
+                metadata_json: None,
+                is_blacklisted: false,
+            })?;
+        }
+        storage.insert_user_correction(&UserCorrection {
+            block_key: "blk_del".to_string(),
+            plan_id: Some("prod".to_string()),
+            created_utc_ms: UtcMs(65_000),
+            note: None,
+        })?;
+
+        let affected = storage.delete_block_range(UtcMs(20_000), UtcMs(60_000), Some("blk_del"))?;
+        assert_eq!(affected, 2);
+
+        let segs = storage.query_segments_between(UtcMs(0), UtcMs(200_000))?;
+        assert_eq!(segs.len(), 2);
+        assert_eq!(
+            (segs[0].start_utc_ms.0, segs[0].end_utc_ms.0),
+            (10_000, 20_000)
+        );
+        assert_eq!(segs[0].end_mono_ms.0, 11_000);
+        assert_eq!(
+            (segs[1].start_utc_ms.0, segs[1].end_utc_ms.0),
+            (80_000, 120_000)
+        );
+
+        let raw = storage.query_raw_events_between(UtcMs(0), UtcMs(200_000))?;
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[0].utc_ms.0, 15_000);
+        assert_eq!(raw[1].utc_ms.0, 90_000);
+
+        assert!(storage.list_user_corrections()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_plan_removes_plan_and_cleans_references() -> Result<(), StorageError> {
+        let mut storage = Storage::open_in_memory()?;
+        storage.upsert_plan(&Plan {
+            id: "plan_a".to_string(),
+            name: "目标A".to_string(),
+            description: String::new(),
+            keywords: vec![],
+            repos: vec![],
+            domains: vec![],
+            archived: false,
+        })?;
+        storage.upsert_plan(&Plan {
+            id: "plan_b".to_string(),
+            name: "目标B".to_string(),
+            description: String::new(),
+            keywords: vec![],
+            repos: vec![],
+            domains: vec![],
+            archived: false,
+        })?;
+        storage.upsert_rule_cache(&RuleCacheEntry {
+            feature_key: "repo:a".to_string(),
+            plan_id: "plan_a".to_string(),
+            source: AttributionSource::UserCorrection,
+            hit_count: 2,
+            status: RuleCacheStatus::Active,
+            updated_utc_ms: UtcMs(10_000),
+        })?;
+        storage.insert_user_correction(&UserCorrection {
+            block_key: "k1".to_string(),
+            plan_id: Some("plan_a".to_string()),
+            created_utc_ms: UtcMs(10_000),
+            note: None,
+        })?;
+        storage.upsert_todo(&TodoRow {
+            id: "t1".to_string(),
+            title: "Task".to_string(),
+            due_date: Some("2026-12-03".to_string()),
+            plan_id: Some("plan_a".to_string()),
+            completed: false,
+        })?;
+        storage.insert_segment(&Segment {
+            start_utc_ms: UtcMs(10_000),
+            end_utc_ms: UtcMs(70_000),
+            start_mono_ms: MonoMs(10_000),
+            end_mono_ms: MonoMs(70_000),
+            process_name: Some("code.exe".to_string()),
+            title: Some(Redacted::new("work".to_string())),
+            category: "开发工具".to_string(),
+            rule_id: None,
+            is_blacklisted: false,
+            is_idle: false,
+        })?;
+
+        assert!(storage.delete_plan("plan_a")?);
+        assert!(!storage.delete_plan("plan_a")?);
+
+        let plans = storage.list_plans(true)?;
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].id, "plan_b");
+        assert_eq!(storage.load_rule_cache()?.entries().count(), 0);
+        assert!(storage.list_user_corrections()?.is_empty());
+        let todos = storage.list_todos()?;
+        assert_eq!(todos[0].plan_id, None);
+        assert_eq!(
+            storage
+                .query_segments_between(UtcMs(0), UtcMs(100_000))?
+                .len(),
+            1
+        );
         Ok(())
     }
 }

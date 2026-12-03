@@ -1,6 +1,11 @@
-# DriftGuard 架构与工程规范
+# Koma（原 DriftGuard）架构与工程规范
 
 本文档是 [DriftGuard-产品设计.md](./DriftGuard-产品设计.md) 配套的工程架构与开发约束手册。核心原则只有一个：**用编译器、Cargo Workspace 物理边界和自动化测试防屎山，而不是靠人工自律。**
+
+> **当前实现状态说明（v0.1.1）**：
+> - 数据库迁移 `0001..0004` 已统一收拢至根目录 `migrations/`（`0004_daily_plan_totals.sql` 已合并归位）；
+> - 前端（`web/src/v4/` + `KomaGlanceWidget`）已收敛为 Koma V4 界面并与 `src-tauri` 对接，前端/Rust DTO 目前为同构手写维护（`ts-rs` / `tauri-specta` 自动化尚未接入，待下一步结构收口）；
+> - Windows DPAPI 主密钥已落地，SQLCipher 编译集成依 [ADR 0002](./adr/0002-dpapi-and-sqlcipher-deferral.md) 延后启用。
 
 ---
 

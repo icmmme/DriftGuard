@@ -91,7 +91,7 @@ export const desktopApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriRuntime()) return "0.1.0";
+    if (!isTauriRuntime()) return "0.1.1";
     return await tauriInvoke<string>("get_app_version");
   },
 
@@ -99,7 +99,7 @@ export const desktopApi = {
     if (!isTauriRuntime()) {
       return {
         available: false,
-        current_version: "0.1.0",
+        current_version: "0.1.1",
         version: null,
         body: null,
         date: null,
@@ -111,5 +111,10 @@ export const desktopApi = {
   async installUpdate(): Promise<boolean> {
     if (!isTauriRuntime()) return false;
     return await tauriInvoke<boolean>("install_update");
+  },
+
+  async setDarkroomTimer(minutes: number): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return await tauriInvoke<number>("set_darkroom_timer", { minutes });
   },
 };

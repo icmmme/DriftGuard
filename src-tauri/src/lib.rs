@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -99,6 +99,16 @@ struct PrivacySettingsPatch {
 
 #[derive(Debug, Clone, Deserialize)]
 struct AddPlanInput {
+    name: String,
+    description: String,
+    repos: Vec<String>,
+    domains: Vec<String>,
+    keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UpdatePlanInput {
+    id: String,
     name: String,
     description: String,
     repos: Vec<String>,
@@ -230,6 +240,7 @@ struct WidgetStateDto {
     segment_duration_ms: u64,
     today_total_ms: u64,
     top_plans: Vec<TopPlanDto>,
+    darkroom_remaining_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -304,6 +315,7 @@ struct DesktopState {
     pos_path: PathBuf,
     rules: RulesConfig,
     settings: Mutex<PrivacySettingsDto>,
+    darkroom_until_utc_ms: Arc<AtomicI64>,
     user_wants_visible: Arc<AtomicBool>,
     hidden_by_fullscreen: Arc<AtomicBool>,
     dock_mode: Mutex<String>,
@@ -316,6 +328,48 @@ impl DesktopState {
 
     fn current_settings(&self) -> PrivacySettingsDto {
         self.settings.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn darkroom_remaining_ms(&self, now_utc_ms: i64) -> u64 {
+        let until = self.darkroom_until_utc_ms.load(Ordering::SeqCst);
+        if until > now_utc_ms {
+            u64::try_from(until.saturating_sub(now_utc_ms)).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn effective_blacklist(&self, now_utc_ms: i64) -> BlacklistSettings {
+        let mut bl = self.current_settings().blacklist();
+        if self.darkroom_remaining_ms(now_utc_ms) > 0 {
+            bl.force_all = true;
+        }
+        bl
+    }
+
+    fn publish_effective_blacklist(&self, now_utc_ms: i64) {
+        let bl = self.effective_blacklist(now_utc_ms);
+        self.blacklist.send_if_modified(|cur| {
+            if *cur == bl {
+                false
+            } else {
+                *cur = bl;
+                true
+            }
+        });
+    }
+
+    fn set_darkroom_minutes(&self, minutes: u32, now_utc_ms: i64) -> u64 {
+        if minutes == 0 {
+            self.darkroom_until_utc_ms.store(0, Ordering::SeqCst);
+            self.publish_effective_blacklist(now_utc_ms);
+            return 0;
+        }
+        let duration_ms = i64::from(minutes).saturating_mul(60_000);
+        let until = now_utc_ms.saturating_add(duration_ms);
+        self.darkroom_until_utc_ms.store(until, Ordering::SeqCst);
+        self.publish_effective_blacklist(now_utc_ms);
+        u64::try_from(duration_ms).unwrap_or(0)
     }
 }
 
@@ -339,6 +393,7 @@ impl PrivacySettingsDto {
         BlacklistSettings {
             processes: self.blacklist_processes.clone(),
             title_keywords: self.blacklist_keywords.clone(),
+            force_all: false,
         }
     }
 }
@@ -637,6 +692,13 @@ fn snapshot_for_date(state: &DesktopState, today: NaiveDate) -> Result<AppSnapsh
             base_status,
             base_seg_dur_ms,
         );
+    let now_utc = now_utc_and_mono().0.as_i64();
+    let darkroom_remaining_ms = state.darkroom_remaining_ms(now_utc);
+    let (current_label, current_status) = if darkroom_remaining_ms > 0 {
+        ("暗房仅计时".to_string(), "blacklisted".to_string())
+    } else {
+        (current_label, current_status)
+    };
 
     let plan_dtos: Vec<PlanDto> = plans_raw
         .into_iter()
@@ -728,6 +790,7 @@ fn snapshot_for_date(state: &DesktopState, today: NaiveDate) -> Result<AppSnapsh
             segment_duration_ms,
             today_total_ms: widget_today_total_ms,
             top_plans,
+            darkroom_remaining_ms,
         },
     })
 }
@@ -797,7 +860,7 @@ fn merge_live_state_into_widget(
     }
 
     let mut effective_rules = state.rules.clone();
-    effective_rules.blacklist = state.current_settings().blacklist();
+    effective_rules.blacklist = state.effective_blacklist(now_utc_and_mono().0.as_i64());
     let is_blacklisted = live.is_blacklisted
         || effective_rules.is_blacklisted(
             live.process_name.as_deref(),
@@ -1113,6 +1176,41 @@ fn add_plan(state: State<'_, DesktopState>, input: AddPlanInput) -> Result<AppSn
 }
 
 #[tauri::command]
+fn update_plan(
+    state: State<'_, DesktopState>,
+    input: UpdatePlanInput,
+) -> Result<AppSnapshotDto, String> {
+    let id = input.id.trim().to_string();
+    let name = input.name.trim().to_string();
+    if id.is_empty() || name.is_empty() {
+        return Err("Plan id and name must not be empty".into());
+    }
+    let storage = state.open_storage()?;
+    let plan = Plan {
+        id,
+        name,
+        description: input.description.trim().to_string(),
+        keywords: input.keywords,
+        repos: input.repos,
+        domains: input.domains,
+        archived: false,
+    };
+    storage
+        .upsert_plan(&plan)
+        .map_err(|e| format!("upsert plan: {e}"))?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn delete_plan(state: State<'_, DesktopState>, plan_id: String) -> Result<AppSnapshotDto, String> {
+    let mut storage = state.open_storage()?;
+    storage
+        .delete_plan(&plan_id)
+        .map_err(|e| format!("delete plan: {e}"))?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
 fn submit_correction(
     state: State<'_, DesktopState>,
     block_key: Option<String>,
@@ -1131,6 +1229,27 @@ fn submit_correction(
     storage
         .correct_blocks(&keys, &plan_id, utc_ms)
         .map_err(|e| e.to_string())?;
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn delete_block(
+    state: State<'_, DesktopState>,
+    block_key: String,
+    start_utc_ms: i64,
+    end_utc_ms: i64,
+) -> Result<AppSnapshotDto, String> {
+    if end_utc_ms <= start_utc_ms {
+        return Err("Invalid block time range".into());
+    }
+    let mut storage = state.open_storage()?;
+    storage
+        .delete_block_range(
+            UtcMs::new(start_utc_ms),
+            UtcMs::new(end_utc_ms),
+            Some(&block_key),
+        )
+        .map_err(|e| format!("delete block: {e}"))?;
     build_snapshot(&state)
 }
 
@@ -1191,10 +1310,6 @@ fn update_privacy_settings(
         }
         let json = serde_json::to_vec_pretty(&guard).map_err(|e| e.to_string())?;
         atomic_write_file(&state.settings_path, &json)?;
-        let blacklist = guard.blacklist();
-        if blacklist != saved.blacklist() {
-            state.blacklist.send_replace(blacklist);
-        }
         let new_retention = guard.retention_days;
         *saved = guard;
         if partial.retention_days.is_some() && new_retention > 0 {
@@ -1203,6 +1318,7 @@ fn update_privacy_settings(
             None
         }
     };
+    state.publish_effective_blacklist(now_utc_and_mono().0.as_i64());
     if let Some(retention_days) = retention_to_purge {
         materialize_and_purge_for_date(
             &state.db_path,
@@ -1212,6 +1328,12 @@ fn update_privacy_settings(
         )?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn set_darkroom_timer(state: State<'_, DesktopState>, minutes: u32) -> Result<u64, String> {
+    let now_utc = now_utc_and_mono().0.as_i64();
+    Ok(state.set_darkroom_minutes(minutes, now_utc))
 }
 
 #[tauri::command]
@@ -1461,6 +1583,12 @@ fn spawn_fullscreen_watcher(
 ) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
+        let st = app.state::<DesktopState>();
+        let now_utc = now_utc_and_mono().0.as_i64();
+        let until = st.darkroom_until_utc_ms.load(Ordering::SeqCst);
+        if until > 0 && now_utc >= until {
+            st.set_darkroom_minutes(0, now_utc);
+        }
         let fullscreen = is_fullscreen_app_active();
         if let Some(win) = app.get_webview_window("widget") {
             if fullscreen && user_wants_visible.load(Ordering::SeqCst) {
@@ -1507,6 +1635,7 @@ pub fn run() {
         pos_path: pos_path.clone(),
         rules,
         settings: Mutex::new(settings),
+        darkroom_until_utc_ms: Arc::new(AtomicI64::new(0)),
         user_wants_visible: Arc::clone(&user_wants_visible),
         hidden_by_fullscreen: Arc::clone(&hidden_by_fullscreen),
         dock_mode: Mutex::new("top_island".to_string()),
@@ -1554,6 +1683,8 @@ pub fn run() {
             let i_toggle =
                 MenuItem::with_id(app, "toggle", "显示 / 隐藏浮窗 (Alt+D)", true, None::<&str>)?;
             let i_main = MenuItem::with_id(app, "open_main", "打开主面板", true, None::<&str>)?;
+            let i_darkroom =
+                MenuItem::with_id(app, "darkroom_15m", "仅计时 15 分钟", true, None::<&str>)?;
             let i_top = MenuItem::with_id(app, "dock_top", "浮窗：顶部灵动岛", true, None::<&str>)?;
             let i_free = MenuItem::with_id(app, "dock_free", "浮窗：桌面小块", true, None::<&str>)?;
             let i_hotkey =
@@ -1562,7 +1693,15 @@ pub fn run() {
 
             let menu = Menu::with_items(
                 app,
-                &[&i_toggle, &i_main, &i_top, &i_free, &i_hotkey, &i_quit],
+                &[
+                    &i_toggle,
+                    &i_main,
+                    &i_darkroom,
+                    &i_top,
+                    &i_free,
+                    &i_hotkey,
+                    &i_quit,
+                ],
             )?;
 
             let mut tray_builder = TrayIconBuilder::new()
@@ -1577,6 +1716,15 @@ pub fn run() {
                                 warn!(%err, "failed to open main panel from tray");
                             }
                         });
+                    }
+                    "darkroom_15m" => {
+                        let st = app_handle.state::<DesktopState>();
+                        let now_utc = now_utc_and_mono().0.as_i64();
+                        if st.darkroom_remaining_ms(now_utc) > 0 {
+                            st.set_darkroom_minutes(0, now_utc);
+                        } else {
+                            st.set_darkroom_minutes(15, now_utc);
+                        }
                     }
                     "dock_free" | "dock_top" | "dock_hotkey" => {
                         let mode = match event.id.as_ref() {
@@ -1662,9 +1810,13 @@ pub fn run() {
             add_todo,
             toggle_todo,
             add_plan,
+            update_plan,
+            delete_plan,
             submit_correction,
+            delete_block,
             blacklist_rule_cache,
             save_privacy_settings,
+            set_darkroom_timer,
             open_main_panel,
             set_widget_dock_mode,
             set_widget_always_on_top,

@@ -936,6 +936,7 @@ mod tests {
         bl_tx.send(BlacklistSettings {
             processes: vec!["notepad.exe".to_string()],
             title_keywords: Vec::new(),
+            force_all: false,
         })?;
         let redacted_live =
             wait_for_live_state(&mut live_rx, |s| s.is_some_and(|v| v.is_blacklisted)).await?;

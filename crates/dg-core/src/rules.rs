@@ -30,6 +30,8 @@ pub struct BlacklistSettings {
     pub processes: Vec<String>,
     #[serde(default)]
     pub title_keywords: Vec<String>,
+    #[serde(default)]
+    pub force_all: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +78,9 @@ impl RulesConfig {
 
     #[must_use]
     pub fn is_blacklisted(&self, process_name: Option<&str>, title: &str) -> bool {
+        if self.blacklist.force_all {
+            return true;
+        }
         let proc_hit = process_name.is_some_and(|p| {
             let p_lower = p.to_lowercase();
             self.blacklist
@@ -152,12 +157,18 @@ mod tests {
             blacklist: BlacklistSettings {
                 processes: vec!["KeePassXC.exe".to_string()],
                 title_keywords: vec!["InPrivate".to_string()],
+                force_all: false,
             },
             ..Default::default()
         };
         assert!(cfg.is_blacklisted(Some("keepassxc.exe"), "vault"));
         assert!(cfg.is_blacklisted(Some("msedge.exe"), "Bank [InPrivate]"));
         assert!(!cfg.is_blacklisted(Some("code.exe"), "main.rs"));
+
+        let mut forced = cfg;
+        forced.blacklist.force_all = true;
+        assert!(forced.is_blacklisted(Some("code.exe"), "main.rs"));
+        assert!(forced.is_blacklisted(None, ""));
     }
 
     #[test]

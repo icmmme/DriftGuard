@@ -30,6 +30,7 @@ impl Fixture {
             blacklist,
             live_state,
             history: Mutex::default(),
+            darkroom_until_utc_ms: Arc::new(AtomicI64::new(0)),
             user_wants_visible: Arc::new(AtomicBool::new(false)),
             hidden_by_fullscreen: Arc::new(AtomicBool::new(false)),
             dock_mode: Mutex::new(String::new()),
@@ -504,5 +505,92 @@ fn atomic_write_replaces_settings_and_widget_pos_without_leaving_temp_files() ->
         });
     assert!(!leftover_tmp);
 
+    Ok(())
+}
+
+#[test]
+fn darkroom_timer_forces_blacklist_until_expired_or_cleared() {
+    let f = Fixture::new();
+    let now = 1_700_000_000_000_i64;
+    assert_eq!(f.state.darkroom_remaining_ms(now), 0);
+    assert!(!f.state.effective_blacklist(now).force_all);
+
+    let rem = f.state.set_darkroom_minutes(15, now);
+    assert_eq!(rem, 15 * MIN);
+    assert_eq!(
+        f.state.darkroom_remaining_ms(now + 5 * MIN as i64),
+        10 * MIN
+    );
+    assert!(f.state.effective_blacklist(now + 5 * MIN as i64).force_all);
+    assert_eq!(f.state.darkroom_remaining_ms(now + 15 * MIN as i64), 0);
+    assert!(!f.state.effective_blacklist(now + 15 * MIN as i64).force_all);
+
+    assert_eq!(f.state.set_darkroom_minutes(0, now + 60_000), 0);
+    assert_eq!(f.state.darkroom_remaining_ms(now + 60_000), 0);
+    assert!(!f.state.effective_blacklist(now + 60_000).force_all);
+}
+
+#[test]
+fn deleting_block_reduces_total_ms_and_preserves_conservation() -> Result<(), String> {
+    let f = Fixture::new();
+    f.plan("QA");
+    let k1 = f.segment(10, 25, "task_keep", false);
+    let k2 = f.segment(40, 50, "task_delete", false);
+    f.correct(&[k1], "QA", 1);
+    f.correct(&[k2], "QA", 2);
+
+    let before = f.snapshot();
+    assert_eq!(before.blocks.len(), 2);
+    assert_eq!(before.summary.total_ms, 25 * MIN);
+
+    let del_block = &before.blocks[1];
+    {
+        let mut storage = f.state.open_storage()?;
+        storage
+            .delete_block_range(
+                UtcMs(del_block.start_utc_ms),
+                UtcMs(del_block.end_utc_ms),
+                Some(&del_block.block_key),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    let after = f.snapshot();
+    assert_eq!(after.blocks.len(), 1);
+    assert_eq!(after.summary.total_ms, 15 * MIN);
+    assert_eq!(
+        after.summary.identified_ms + after.summary.unidentified_ms + after.summary.blacklisted_ms,
+        after.summary.total_ms
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_plan_removes_goal_but_preserves_recorded_duration() -> Result<(), String> {
+    let f = Fixture::new();
+    f.plan("QA");
+    f.plan("Side");
+    let k1 = f.segment(10, 30, "qa_work", false);
+    f.correct(&[k1], "QA", 1);
+
+    let before = f.snapshot();
+    assert_eq!(before.plans.len(), 2);
+    assert_eq!(before.summary.total_ms, 20 * MIN);
+    assert_eq!(before.summary.identified_ms, 20 * MIN);
+
+    {
+        let mut storage = f.state.open_storage()?;
+        let deleted = storage.delete_plan("QA").map_err(|e| e.to_string())?;
+        assert!(deleted);
+    }
+
+    let after = f.snapshot();
+    assert_eq!(after.plans.len(), 1);
+    assert_eq!(after.plans[0].id, "Side");
+    assert_eq!(after.summary.total_ms, 20 * MIN);
+    assert_eq!(
+        after.summary.identified_ms + after.summary.unidentified_ms + after.summary.blacklisted_ms,
+        after.summary.total_ms
+    );
     Ok(())
 }

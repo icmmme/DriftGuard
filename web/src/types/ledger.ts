@@ -128,6 +128,7 @@ export interface WidgetStateDto {
   segment_duration_ms: number;
   today_total_ms: number;
   top_plans: Array<{ id: string; name: string; today_ms: number }>;
+  darkroom_remaining_ms?: number;
 }
 
 export interface AppSnapshot {
