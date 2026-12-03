@@ -91,7 +91,7 @@ export const desktopApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriRuntime()) return "0.1.1";
+    if (!isTauriRuntime()) return "0.2.0";
     return await tauriInvoke<string>("get_app_version");
   },
 
@@ -99,7 +99,7 @@ export const desktopApi = {
     if (!isTauriRuntime()) {
       return {
         available: false,
-        current_version: "0.1.1",
+        current_version: "0.2.0",
         version: null,
         body: null,
         date: null,

@@ -31,7 +31,7 @@ export function PrivacyView({
 }: PrivacyViewProps) {
   const [newProc, setNewProc] = useState("");
   const [inlineMsg, setInlineMsg] = useState("");
-  const [appVersion, setAppVersion] = useState("0.1.1");
+  const [appVersion, setAppVersion] = useState("0.2.0");
   const [updateState, setUpdateState] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
 
